@@ -64,6 +64,24 @@ function writeIndex(clerkDir, idx) {
   fs.renameSync(f + '.tmp', f);
 }
 
+function sleepMs(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+/**
+ * Wait until no writer is still adding to `file`. A hook that opened observations.jsonl just BEFORE the rename
+ * writes into the renamed archive just AFTER it (Windows CI, 2026-12-10: 47 of 48 records kept). The file must
+ * hold the same size for SETTLE_MS before it is read.
+ */
+const SETTLE_MS = 150;
+function settle(file, maxWaitMs = 3000) {
+  let last = size(file);
+  for (let waited = 0; waited < maxWaitMs; waited += SETTLE_MS) {
+    sleepMs(SETTLE_MS);
+    const now = size(file);
+    if (now === last) return;
+    last = now;
+  }
+}
+
 /** gzip `plain` to `plain + '.gz'`, prove the copy, then remove the plain file. Returns the .gz path or null. */
 function compressFile(plain) {
   const gz = plain + '.gz';
@@ -72,6 +90,7 @@ function compressFile(plain) {
   fs.writeFileSync(part, zlib.gzipSync(raw, { level: 6 }), { mode: 0o600 });
   const back = zlib.gunzipSync(fs.readFileSync(part));
   if (!back.equals(raw)) { fs.unlinkSync(part); return null; }   // never remove the plain copy on a bad read-back
+  if (size(plain) !== raw.length) { fs.unlinkSync(part); return null; }   // a late write arrived: keep the plain file
   fs.renameSync(part, gz);
   fs.unlinkSync(plain);
   return gz;
@@ -102,6 +121,7 @@ function maybeRotate(clerkDir, maxBytes = MAX_SIZE_BYTES) {
       n++;
     } while (fs.existsSync(archive) || fs.existsSync(archive + '.gz'));
     try { fs.renameSync(logFile, archive); } catch { return false; }   // busy on Windows: retry next call
+    settle(archive);
     const records = parseLines(fs.readFileSync(archive, 'utf-8'));
     if (!fs.existsSync(logFile)) fs.writeFileSync(logFile, '', { mode: 0o600 });
     fs.appendFileSync(logFile, JSON.stringify(buildRotationSummary(records)) + '\n');
