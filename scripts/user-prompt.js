@@ -7,6 +7,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const { redact } = require('./redact');
+const { clerkDirFor, appendRecord } = require('./common');
 
 async function main() {
   try {
@@ -15,7 +17,7 @@ async function main() {
     const input = JSON.parse(Buffer.concat(chunks).toString());
 
     const { session_id, cwd } = input;
-    const clerkDir = path.join(cwd, '.claude', 'clerk');
+    const clerkDir = clerkDirFor(input);   // the project's log, not the shell's folder (common.js)
 
     // Check for DISABLED flag or CLERK_OFF env
     if (fs.existsSync(path.join(clerkDir, 'DISABLED')) || process.env.CLERK_OFF === '1') {
@@ -29,15 +31,20 @@ async function main() {
     // Extract user message — it comes in input.prompt or input.user_prompt
     const userMessage = input.prompt || input.user_prompt || input.content || '';
 
+    // Full message, redacted. People paste credentials into chat — that is precisely how a
+    // Cloudflare tunnel token reached this project's log on 2026-08-17 — so the prompt stream is
+    // no safer than the command stream and gets the same treatment.
+    const { text, redactions } = redact(userMessage);
+
     const record = {
       type: 'user_prompt',
       ts: new Date().toISOString(),
       session: session_id,
-      message: userMessage.slice(0, 500)  // Truncate long messages
+      message: text
     };
+    if (redactions.length) record.redacted = [...new Set(redactions)];
 
-    const logFile = path.join(clerkDir, 'observations.jsonl');
-    fs.appendFileSync(logFile, JSON.stringify(record) + '\n');
+    appendRecord(clerkDir, record);
 
     process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
   } catch {

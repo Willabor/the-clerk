@@ -9,7 +9,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const MAX_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB — auto-rotate threshold
+const { clerkDirFor, projectDir } = require('./common');
+const { maybeRotate, compressOld, archiveRecords, readLog, parseLines } = require('./rotate');
 
 function getFileSize(filePath) {
   try {
@@ -19,109 +20,7 @@ function getFileSize(filePath) {
   }
 }
 
-function buildRotationSummary(logFile) {
-  // Build a summary of the archive before rotating
-  try {
-    const content = fs.readFileSync(logFile, 'utf-8').trim();
-    if (!content) return null;
-
-    const lines = content.split('\n');
-    const records = lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-
-    // Gather stats
-    const sessionIds = new Set();
-    const filesTouched = {};
-    const toolCounts = {};
-    let firstTs = null;
-    let lastTs = null;
-    let userPrompts = 0;
-    let observations = 0;
-
-    for (const r of records) {
-      if (r.session) sessionIds.add(r.session);
-      if (r.ts) {
-        if (!firstTs || r.ts < firstTs) firstTs = r.ts;
-        if (!lastTs || r.ts > lastTs) lastTs = r.ts;
-      }
-      if (r.type === 'observation') {
-        observations++;
-        if (r.tool) toolCounts[r.tool] = (toolCounts[r.tool] || 0) + 1;
-        if (r.files) {
-          for (const f of r.files) {
-            // Use just the filename for readability
-            const name = path.basename(f);
-            filesTouched[name] = (filesTouched[name] || 0) + 1;
-          }
-        }
-      }
-      if (r.type === 'user_prompt') userPrompts++;
-    }
-
-    // Top 10 most-touched files
-    const topFiles = Object.entries(filesTouched)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([name, count]) => `${name} (${count}x)`);
-
-    // Top 5 tools
-    const topTools = Object.entries(toolCounts)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5)
-      .map(([tool, count]) => `${tool} (${count}x)`);
-
-    // Date range
-    const startDate = firstTs ? new Date(firstTs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'unknown';
-    const endDate = lastTs ? new Date(lastTs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'unknown';
-
-    // Last 5 user prompts (what was the user working on?)
-    const recentPrompts = records
-      .filter(r => r.type === 'user_prompt' && r.message)
-      .slice(-5)
-      .map(r => r.message.slice(0, 100));
-
-    return {
-      type: 'rotation_summary',
-      ts: new Date().toISOString(),
-      period: `${startDate} — ${endDate}`,
-      total_sessions: sessionIds.size,
-      total_observations: observations,
-      total_prompts: userPrompts,
-      top_files: topFiles,
-      top_tools: topTools,
-      recent_work: recentPrompts
-    };
-  } catch {
-    return null;
-  }
-}
-
-function autoRotate(logFile, clerkDir) {
-  const size = getFileSize(logFile);
-  if (size < MAX_SIZE_BYTES) return;
-
-  // Build summary BEFORE rotating
-  const summary = buildRotationSummary(logFile);
-
-  // Rotate: rename current file with date stamp
-  const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const archiveName = `observations_archive_${date}.jsonl`;
-  const archivePath = path.join(clerkDir, archiveName);
-
-  // If archive already exists today, append a counter
-  let finalPath = archivePath;
-  let counter = 1;
-  while (fs.existsSync(finalPath)) {
-    finalPath = path.join(clerkDir, `observations_archive_${date}_${counter}.jsonl`);
-    counter++;
-  }
-
-  fs.renameSync(logFile, finalPath);
-
-  // Write summary as first record in new file
-  if (summary) {
-    fs.appendFileSync(logFile, JSON.stringify(summary) + '\n');
-  }
-}
+// buildRotationSummary / autoRotate moved to rotate.js (v1.2: also called from capture, gzip archives).
 
 function readTail(filePath, bytes) {
   // Read only the last N bytes of the file — efficient for large files
@@ -200,7 +99,7 @@ function getQuickStats(filePath) {
 function getLatestArchive(clerkDir) {
   try {
     const files = fs.readdirSync(clerkDir)
-      .filter(f => f.startsWith('observations_archive_') && f.endsWith('.jsonl'))
+      .filter(f => /^observations_archive_.*\.jsonl(\.gz)?$/.test(f))
       .sort()
       .reverse();
     if (files.length === 0) return null;
@@ -225,7 +124,7 @@ async function main() {
     const input = JSON.parse(Buffer.concat(chunks).toString());
 
     const { session_id, cwd } = input;
-    const clerkDir = path.join(cwd, '.claude', 'clerk');
+    const clerkDir = clerkDirFor(input);   // the project's log, not the shell's folder (common.js)
     const logFile = path.join(clerkDir, 'observations.jsonl');
 
     // Check for DISABLED flag
@@ -244,7 +143,8 @@ async function main() {
     fs.mkdirSync(clerkDir, { recursive: true });
 
     // Auto-rotate if file is too large
-    autoRotate(logFile, clerkDir);
+    maybeRotate(clerkDir);
+    compressOld(clerkDir);   // gzip plain archives left by v1.0/1.1, a few per start
 
     // Record session start
     const sessionRecord = {
@@ -258,16 +158,9 @@ async function main() {
     // Gather stats (efficiently — no full file read for large files)
     const stats = getQuickStats(logFile);
 
-    // Add archived records to total count
-    try {
-      const archives = fs.readdirSync(clerkDir)
-        .filter(f => f.startsWith('observations_archive_') && f.endsWith('.jsonl'));
-      for (const archive of archives) {
-        const archiveSize = getFileSize(path.join(clerkDir, archive));
-        stats.records += Math.round(archiveSize / 460);
-        stats.estimated = true;
-      }
-    } catch {}
+    // Add archived records to total count (real counts from archives.json, v1.2)
+    const arch = archiveRecords(clerkDir);
+    if (arch) { stats.records += arch; stats.estimated = true; }
 
     // Get recent observations (reads only last 64KB)
     let recentObs = readLastRecords(logFile, 30)
@@ -278,7 +171,7 @@ async function main() {
     if (recentObs.length < 5) {
       const latestArchive = getLatestArchive(clerkDir);
       if (latestArchive) {
-        const archiveObs = readLastRecords(latestArchive, 30)
+        const archiveObs = (latestArchive.endsWith('.gz') ? parseLines(readLog(latestArchive)).slice(-30) : readLastRecords(latestArchive, 30))
           .filter(o => o.type === 'observation' || o.type === 'user_prompt')
           .slice(-15);
         // Prepend archive observations, then append current
@@ -287,7 +180,7 @@ async function main() {
     }
 
     // Get project folder name
-    const projectName = path.basename(cwd);
+    const projectName = path.basename(projectDir(input));
 
     // Build context injection
     const approx = stats.estimated ? '~' : '';
