@@ -140,7 +140,7 @@ test('Capture skips meta tools (TodoRead)', () => {
   assert.strictEqual(getRecords().length, beforeCount, 'Meta tool was not skipped');
 });
 
-test('Capture truncates response to 300 chars', () => {
+test('Capture keeps the full response (v1.1: no truncation)', () => {
   const longResponse = 'x'.repeat(1000);
   runHook('capture.js', {
     session_id: 'test-1',
@@ -151,7 +151,7 @@ test('Capture truncates response to 300 chars', () => {
   });
   const records = getRecords();
   const obs = records[records.length - 1];
-  assert.ok(obs.response_preview.length <= 300, `Response not truncated: ${obs.response_preview.length} chars`);
+  assert.strictEqual(obs.response, longResponse, 'response must be kept whole');
 });
 
 // Test user-prompt
@@ -167,7 +167,7 @@ test('UserPrompt records user message', () => {
   assert.ok(prompts[prompts.length - 1].message.includes('fix the login bug'), 'Message not recorded');
 });
 
-test('UserPrompt truncates to 500 chars', () => {
+test('UserPrompt keeps the full message (v1.1: no truncation)', () => {
   const longMessage = 'a'.repeat(1000);
   runHook('user-prompt.js', {
     session_id: 'test-1',
@@ -176,7 +176,7 @@ test('UserPrompt truncates to 500 chars', () => {
   });
   const records = getRecords();
   const prompt = records[records.length - 1];
-  assert.ok(prompt.message.length <= 500, `Message not truncated: ${prompt.message.length} chars`);
+  assert.strictEqual(prompt.message, longMessage, 'message must be kept whole');
 });
 
 // Test session-end
