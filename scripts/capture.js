@@ -8,6 +8,8 @@
 const fs = require('fs');
 const path = require('path');
 const { redact } = require('./redact');
+const { clerkDirFor, appendRecord } = require('./common');
+const { maybeRotate } = require('./rotate');
 
 const SKIP_TOOLS = new Set([
   'TodoRead', 'TodoWrite', 'AskUserQuestion', 'Skill',
@@ -87,7 +89,8 @@ async function main() {
     }
 
     // Check for DISABLED flag
-    const clerkDir = path.join(cwd, '.claude', 'clerk');
+    // The PROJECT's log, not the shell's current folder (common.js explains why).
+    const clerkDir = clerkDirFor(input);
     if (fs.existsSync(path.join(clerkDir, 'DISABLED'))) {
       process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
       process.exit(0);
@@ -123,9 +126,9 @@ async function main() {
 
     // Append to JSONL file, 0600 from the moment it is created: the log is a transcript of
     // everything this machine did, and it should not be world-readable even after redaction.
-    const logFile = path.join(clerkDir, 'observations.jsonl');
-    if (!fs.existsSync(logFile)) fs.writeFileSync(logFile, '', { mode: 0o600 });
-    fs.appendFileSync(logFile, JSON.stringify(observation) + '\n');
+    appendRecord(clerkDir, observation);
+    // Long sessions rotate too (v1.2): one stat per call, the rotation itself is rare.
+    try { maybeRotate(clerkDir); } catch { /* never block a tool call */ }
 
     process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
   } catch (err) {

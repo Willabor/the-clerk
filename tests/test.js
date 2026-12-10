@@ -180,14 +180,14 @@ test('UserPrompt keeps the full message (v1.1: no truncation)', () => {
 });
 
 // Test session-end
-test('SessionEnd writes session_end record', () => {
+test('Stop hook (session-end.js) writes a turn_end record (v1.2)', () => {
   runHook('session-end.js', {
     session_id: 'test-1',
     cwd: TEST_DIR
   });
   const records = getRecords();
-  const ends = records.filter(r => r.type === 'session_end');
-  assert.ok(ends.length > 0, 'No session_end record found');
+  const ends = records.filter(r => r.type === 'turn_end');
+  assert.ok(ends.length > 0, 'No turn_end record found');
 });
 
 // Test DISABLED flag

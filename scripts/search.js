@@ -86,7 +86,7 @@ function parseArgs(argv) {
 }
 
 function defaultLog() {
-  return path.join(process.cwd(), '.claude', 'clerk', 'observations.jsonl');
+  return path.join(require('./common').clerkDirFor({ cwd: process.cwd() }), 'observations.jsonl');
 }
 
 function recordText(r) {
@@ -102,7 +102,7 @@ function fmt(r) {
   const sess = (r.session || '').slice(0, 8);
   const mark = r.redacted ? ` [redacted:${r.redacted.join(',')}]` : '';
   if (r.type === 'user_prompt') return `${ts}  ${sess}  USER${mark}\n    ${r.message || ''}`;
-  if (r.type === 'session_start' || r.type === 'session_end') return `${ts}  ${sess}  ${r.type.toUpperCase()}`;
+  if (r.type === 'session_start' || r.type === 'session_end' || r.type === 'turn_end') return `${ts}  ${sess}  ${r.type.toUpperCase()}`;
   const body = r.summary || '';
   return `${ts}  ${sess}  ${r.tool || '?'}${mark}\n    ${body}`;
 }
@@ -125,7 +125,7 @@ function findLogs(root, depth = 6) {
       const full = path.join(dir, e.name);
       if (e.name === 'clerk' && path.basename(dir) === '.claude') {
         try {
-          for (const f of fs.readdirSync(full)) if (f.endsWith('.jsonl')) found.push(path.join(full, f));
+          for (const f of fs.readdirSync(full)) if (/.jsonl(.gz)?$/.test(f)) found.push(path.join(full, f));   // v1.2 archives are .jsonl.gz
         } catch { /* unreadable dir is reported by the caller as unknown, not as clean */ }
         continue;
       }
@@ -186,7 +186,8 @@ async function main() {
   }
   const plain = o.terms.join(' ');
 
-  const rl = readline.createInterface({ input: fs.createReadStream(logFile), crlfDelay: Infinity });
+  const src = fs.createReadStream(logFile);
+  const rl = readline.createInterface({ input: logFile.endsWith('.gz') ? src.pipe(require('zlib').createGunzip()) : src, crlfDelay: Infinity });
   const out = [];
   const stats = { total: 0, matched: 0, byTool: {}, byType: {}, redacted: 0, first: null, last: null };
   const audit = { hits: 0, byKind: {}, samples: [] };
