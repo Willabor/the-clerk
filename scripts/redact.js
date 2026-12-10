@@ -38,6 +38,10 @@ const PATTERNS = [
   // pattern list written by someone else forgets.
   { kind: 'google-oauth', re: /\bya29\.[A-Za-z0-9_-]{20,}/g },
   { kind: 'google-refresh', re: /\b1\/\/[A-Za-z0-9_-]{30,}/g },
+  // v1.2 (2026-12-10, each one measured MISSED by v1.1 on a real shape from our machines):
+  // Spike Chat GPT-connection OAuth tokens (access gpto_, refresh gptr_) and Tailscale auth/API keys.
+  { kind: 'spike-gpt-token', re: /\bgpt[or]_[A-Za-z0-9_-]{16,}/g },
+  { kind: 'tailscale-key', re: /\btskey-[A-Za-z0-9-]{20,}/g },
 
   // JWTs and Cloudflare tunnel tokens (base64url JSON, three or more dot-joined segments)
   { kind: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}={0,2}(?:\.[A-Za-z0-9_-]+={0,2}){1,2}/g },
@@ -50,6 +54,20 @@ const PATTERNS = [
   // Private key blocks
   { kind: 'private-key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g },
 
+  // JSON-quoted keys: "password":"…", "reportSecret": "…", "CHAT_TOKEN": "…". v1.1's assignment rule needs
+  // the name to touch the `:`, so the closing quote of a JSON key let every JSON secret through (config files
+  // read with cat/Read, API answers). `auth(?!or)` keeps "author" out.
+  {
+    kind: 'json-secret', keepPrefix: true,
+    // `\\*` before each quote: the same text inside a JSON-encoded tool response arrives as \"password\":\"…\".
+    re: /(\\*"[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api_?key|private_?key|access_?key|credential|auth(?!or))[A-Za-z0-9_.-]*\\*"\s*:\s*\\*")([^"\\]{6,})/gi,
+  },
+  // A password glued to -p on a command line (7-Zip, mysql): `7z a -pKEY …`, `mysql -pKEY`. Only after those
+  // tools, because `-p` means "port" or "parents" elsewhere (ssh -p 22, mkdir -p).
+  {
+    kind: 'cli-password', keepPrefix: true,
+    re: /(\b(?:7z|7za|7zr|mysql|mysqldump|mysqladmin)(?:\.exe)?["']?\s(?:[^\n|;&]*?\s)?-p)([^\s"'-][^\s"']{3,})/gi,
+  },
   // Generic assignments: KEY=…, token: "…", password '…', Authorization: Bearer …
   { kind: 'bearer', re: /\b[Bb]earer\s+[A-Za-z0-9._~+/-]{12,}={0,2}/g },
   {
@@ -73,12 +91,12 @@ function redact(value) {
   let text = typeof value === 'string' ? value : safeStringify(value);
   const redactions = [];
 
-  for (const { kind, re } of PATTERNS) {
+  for (const { kind, re, keepPrefix } of PATTERNS) {
     text = text.replace(re, (match, g1, g2) => {
       redactions.push(kind);
       // For assignment-shaped matches keep the NAME and redact only the value: knowing that
       // CF_TUNNEL_TOKEN was set is useful; knowing its value is a liability.
-      if ((kind === 'assigned-secret' || kind === 'url-param-secret') && g1 !== undefined) {
+      if ((keepPrefix || kind === 'assigned-secret' || kind === 'url-param-secret') && g1 !== undefined) {
         return `${g1}[REDACTED:${kind}]`;
       }
       return `[REDACTED:${kind}]`;
