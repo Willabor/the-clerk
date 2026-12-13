@@ -184,3 +184,38 @@ test('R2 after a clean update the receipt is current: a second check the same da
     assert.strictEqual(again.result, 'not-due', JSON.stringify(again));
   } finally { s.close(); }
 });
+
+// ---------- third round on 34fc595c (Uran C1-C3): his controls, unchanged, scored by his assess.py ----------
+const CTL = path.join(__dirname, 'review-34fc595c');
+const PY = ['python3', 'python'].find((p) => spawnSync(p, ['--version'], { encoding: 'utf8' }).status === 0);
+test('C1-C3 Uran\'s settle / rotate / follow controls all pass (assess.py)', () => {
+  const out = tmp('clerk-c13-');
+  const root = process.env.CLERK_SCRIPTS ? path.dirname(process.env.CLERK_SCRIPTS) : path.join(__dirname, '..');
+  for (const c of ['settle', 'rotate', 'follow']) {
+    const r = spawnSync(process.execPath, [path.join(CTL, c + '.cjs')], { cwd: root, encoding: 'utf8', timeout: 900000, env: { ...process.env, CLERK_OFF: '', CLERK_TEST_CRASH: '', CLERK_TEST_FAIL: '' } });
+    fs.writeFileSync(path.join(out, c + '.log'), r.stdout);
+  }
+  assert.ok(PY, 'python is needed to score the controls');
+  const a = spawnSync(PY, [path.join(CTL, 'assess.py'), out], { encoding: 'utf8' });
+  assert.strictEqual(a.status, 0, a.stdout.split('\n').filter((l) => /^FAIL/.test(l)).join('; ') || a.stderr);
+}, true);
+
+test('C2 upgrade from a 34fc595c marker (bare time), stopped after the new launcher, no scripts/: logs once', async () => {
+  const h = B.v12Home(); assert.strictEqual(B.install(h).status, 0);
+  const act = JSON.parse(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8')).active;
+  fs.writeFileSync(path.join(h.clerk, 'versions', act, '.complete'), new Date().toISOString());   // the old marker format
+  fs.rmSync(path.join(h.clerk, 'scripts'), { recursive: true, force: true });
+  const { s, url } = await B.server((d) => B.pub(d, '1.3.1', B.bundle('1.3.1')));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: B.pubHex }));
+    const r = await B.checkWith(h, ['--check', '--force'], { CLERK_TEST_CRASH: 'launcher' });
+    assert.strictEqual(r.code, 9, 'did not stop after placing the launcher');
+    const proj = tmp('clerk-c2m-');
+    const ups = JSON.parse(fs.readFileSync(h.settings, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command;
+    const p = spawnSync(ups, { shell: true, input: JSON.stringify({ session_id: 'm', cwd: proj, prompt: 'marker check' }), encoding: 'utf8', env: B.childEnv(h, { CLAUDE_PROJECT_DIR: proj, CLERK_RECALL: '0' }) });
+    assert.strictEqual(p.status, 0, p.stderr);
+    const log = path.join(proj, '.claude', 'clerk', 'observations.jsonl');
+    const n = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter((l) => /marker check/.test(l)).length : 0;
+    assert.strictEqual(n, 1, 'the prompt was not logged exactly once');
+  } finally { s.close(); }
+});

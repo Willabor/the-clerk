@@ -43,12 +43,24 @@ function owned(cmd, home) {
   return !!m && norm(m[1]) === norm(home);
 }
 
+const plain = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+/**
+ * The settings, or null when they cannot be SAFELY rewritten (Uran C3): not JSON, not an object, a `hooks` that is
+ * present but not an object, an event value that is not a list, or a group that is not an object with a `hooks` list.
+ * A missing `hooks` is an empty section. On null nothing is written and no registration is recorded.
+ */
 function readSettings(settingsFile) {
   let settings = {};
   if (fs.existsSync(settingsFile)) {
     try { settings = JSON.parse(fs.readFileSync(settingsFile, 'utf-8')); } catch { return null; }
   }
-  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+  if (!plain(settings)) return null;
+  if (settings.hooks === undefined) return settings;
+  if (!plain(settings.hooks)) return null;
+  for (const list of Object.values(settings.hooks)) {
+    if (!Array.isArray(list)) return null;
+    for (const g of list) if (!plain(g) || !Array.isArray(g.hooks)) return null;
+  }
   return settings;
 }
 function writeSettings(settingsFile, settings) {
@@ -68,13 +80,13 @@ function writeSettings(settingsFile, settings) {
 function reconcile(settingsFile, home, want) {
   const settings = readSettings(settingsFile);
   if (!settings) return null;
-  const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
+  const hooks = settings.hooks || {};
   const changed = [];
   for (const event of new Set([...Object.keys(hooks), ...Object.keys(want)])) {
     const before = JSON.stringify(hooks[event]);
-    let list = Array.isArray(hooks[event]) ? hooks[event] : [];
-    list = list.flatMap((g) => {
-      if (!g || !Array.isArray(g.hooks)) return [g];
+    const orig = hooks[event] || [];
+    if (!want[event] && !orig.some((g) => g.hooks.some((h) => h && owned(h.command, home)))) continue;   // not ours
+    const list = orig.flatMap((g) => {
       const kept = g.hooks.filter((h) => !(h && owned(h.command, home)));
       if (kept.length === g.hooks.length) return [g];
       return kept.length ? [{ ...g, hooks: kept }] : [];
@@ -109,8 +121,10 @@ if (require.main === module) {
   if (a[0] !== '--ensure' || !a[1] || !a[2]) { console.error('usage: node hooks.js --ensure <settings.json> <clerkHome>'); process.exit(2); }
   try {
     const changed = ensureHooks(a[1], a[2]);
-    if (changed === null) { console.error('settings file does not parse'); process.exit(3); }
-    console.log(JSON.stringify({ changed }));
+    if (changed === null) { console.error('settings file cannot be safely rewritten'); process.exit(3); }
+    // Report WHICH version registered (this file's own folder) and its events: the receipt names what really ran.
+    let version = ''; try { version = fs.readFileSync(path.join(__dirname, 'VERSION'), 'utf8').trim(); } catch { /* none */ }
+    console.log(JSON.stringify({ changed, version, events: Object.keys(FILE) }));
   } catch (e) { console.error(String(e.message || e)); process.exit(2); }
 }
 

@@ -145,10 +145,10 @@ test('B1 unreadable settings: the update says hooks-pending, every later check r
 test('B2 a new version whose OWN launcher is broken never replaces the working launcher or goes active', async () => {
   const h = v12Home(); assert.strictEqual(install(h).status, 0);
   const runBefore = fs.readFileSync(path.join(h.clerk, 'run.js')); const actBefore = fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8');
-  const { s, url } = await server((d) => pub(d, '1.3.1', bundle('1.3.1', { 'run.js': () => 'process.exit(1);\n' })));
+  const { s, url } = await server((d) => pub(d, '1.3.1', bundle('1.3.1', { 'run.js': (x) => x.includes('if (require.main === module) {') ? x.replace('if (require.main === module) {', 'if (require.main === module) { process.exit(1);') : 'process.exit(1);\n' })));
   try {
     fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: pubHex }));
-    const r = await check(h); assert.strictEqual(r.result, 'failed', JSON.stringify(r)); assert.match(r.error, /probe failed/);
+    const r = await check(h); assert.strictEqual(r.result, 'failed', JSON.stringify(r)); assert.match(r.error, /probe failed/);   // its rule loads fine (self-test passes); only STARTING through it fails
     assert.ok(fs.readFileSync(path.join(h.clerk, 'run.js')).equals(runBefore), 'the broken launcher replaced the working one');
     assert.strictEqual(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8'), actBefore);
     assert.strictEqual(startSession(h, tmp('clerk-b2p-')), 1);

@@ -183,7 +183,7 @@ async function main() {
   }
   if (o.index) {
     const s = buildIndex(dir, { rebuild: o.rebuild });
-    if (!s.ok) { console.error(`index not built: ${s.why}`); process.exit(s.why === 'locked' ? 0 : 2); }
+    if (!s.ok) { console.error(`index not built: ${s.why}`); process.exit(s.why === 'locked' || s.why === 'rotating' ? 0 : 2); }
     console.log(`index ok: ${s.added} record(s) added from ${s.sources} source(s); ${s.skills} skill file(s) (re)indexed`);
     process.exit(0);
   }

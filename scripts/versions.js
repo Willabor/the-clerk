@@ -53,14 +53,14 @@ function readActive(home) {
   } catch { return { active: null, previous: null }; }
 }
 
-/** The version the hooks run now: active.json, else the pre-launcher scripts/VERSION. */
-const complete = (home, v) => !!v && fs.existsSync(path.join(home, 'versions', v, '.complete'));
+const R = require('./run.js');   // the launcher's own rule: one definition of a usable copy
+const complete = (home, v) => !!v && R.usable(path.join(home, 'versions', v));
 
-/** The version the launcher really runs: the same order as run.js (active, previous, then scripts/). */
+/** The version the launcher really runs (run.js resolve(): the first usable of active, previous, scripts/). */
 function runningVersion(home) {
-  const a = readActive(home);
-  if (complete(home, a.active)) return a.active;
-  if (complete(home, a.previous)) return a.previous;
+  const c = R.resolve(home, {});
+  if (!c) return '';
+  if (!c.legacy) return c.version;
   try { return fs.readFileSync(path.join(home, 'scripts', 'VERSION'), 'utf8').trim(); } catch { return ''; }
 }
 
@@ -71,7 +71,7 @@ function stageVersion(home, version, files) {
   fs.mkdirSync(root, { recursive: true });
   const target = path.join(root, version);
   const act = readActive(home);
-  if (act.active === version && fs.existsSync(path.join(target, '.complete'))) return target;   // already there
+  if (act.active === version && complete(home, version)) return target;   // already there AND usable
   const stage = path.join(root, `.stage-${version}-${process.pid}`);
   fs.rmSync(stage, { recursive: true, force: true });
   fs.mkdirSync(stage);
@@ -81,9 +81,10 @@ function stageVersion(home, version, files) {
   const t = spawnSync(process.execPath, [path.join(stage, 'selftest.js')], { encoding: 'utf8', timeout: 60000, env });
   if (t.status !== 0) {
     fs.rmSync(stage, { recursive: true, force: true });
-    throw new Error('self-test failed: ' + String(t.stderr || t.stdout || t.error).trim().slice(0, 300));
+    throw new Error('self-test failed: ' + String(t.stderr || t.stdout || t.error || 'exit ' + t.status).trim().slice(0, 300));
   }
-  fs.writeFileSync(path.join(stage, '.complete'), new Date().toISOString());
+  // The marker lists every file of the version: the launcher uses the copy only while all of them are there.
+  fs.writeFileSync(path.join(stage, '.complete'), JSON.stringify({ files: Object.keys(files).sort(), at: new Date().toISOString() }));
   crashPoint('staged');
   // A folder of this version that is not the running one is replaced (an earlier, unfinished attempt).
   if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
@@ -124,16 +125,32 @@ function activate(home, version) {
 /** Register the hooks with the ACTIVE version's hooks.js, in a new process (never a cached module). */
 function registerHooks(home, settings) {
   const r = spawnSync(process.execPath, [path.join(home, 'run.js'), 'hooks.js', '--ensure', settings, home], { encoding: 'utf8', timeout: 30000 });
-  let changed = null;
-  try { changed = JSON.parse(String(r.stdout || '').trim()).changed; } catch { /* not ok */ }
-  if (r.status === 0 && Array.isArray(changed)) {
-    // Durable binding: the hooks are registered FOR this version in this settings file. Any check that finds another
-    // running version (a stop after `activate`, a rollback, a fallback) registers again.
-    writeAtomic(path.join(home, 'hooks-registered.json'), JSON.stringify({ version: runningVersion(home), settings, at: new Date().toISOString() }));
-    return { hooks: 'ok', changed };
+  let out = null;
+  try { out = JSON.parse(String(r.stdout || '').trim()); } catch { /* not ok */ }
+  if (r.status === 0 && out && Array.isArray(out.changed) && Array.isArray(out.events) && typeof out.version === 'string') {
+    // Check on disk that exactly the reported events carry one handler of this install, and no other event does.
+    const bad = registeredWrong(settings, home, out.events);
+    if (bad) return { hooks: 'pending', error: 'registration not on disk: ' + bad };
+    // Durable binding: the receipt names the version whose hooks.js REALLY ran (it reports itself). A check that
+    // finds another running version (a stop after `activate`, a fallback, a lost file) registers again.
+    writeAtomic(path.join(home, 'hooks-registered.json'), JSON.stringify({ version: out.version, events: out.events, settings, at: new Date().toISOString() }));
+    return { hooks: 'ok', changed: out.changed };
   }
-  const why = r.status === 3 ? 'settings file does not parse' : String(r.stderr || r.error || 'exit ' + r.status).trim().slice(0, 200);
+  const why = r.status === 3 ? 'settings file cannot be safely rewritten' : String(r.stderr || r.error || 'exit ' + r.status).trim().slice(0, 200);
   return { hooks: 'pending', error: why };
+}
+
+/** '' when `events` each have exactly one handler owned by this home and no other event has one; else the reason. */
+function registeredWrong(settingsFile, home, events) {
+  const { owned } = require('./hooks');
+  let s; try { s = JSON.parse(fs.readFileSync(settingsFile, 'utf8')); } catch { return 'settings unreadable'; }
+  const hooks = s && s.hooks && typeof s.hooks === 'object' && !Array.isArray(s.hooks) ? s.hooks : {};
+  for (const ev of new Set([...Object.keys(hooks), ...events])) {
+    const list = Array.isArray(hooks[ev]) ? hooks[ev] : [];
+    const n = list.flatMap((g) => (g && Array.isArray(g.hooks) ? g.hooks : [])).filter((h) => h && owned(h.command, home)).length;
+    if (n !== (events.includes(ev) ? 1 : 0)) return `${ev}: ${n} handlers`;
+  }
+  return '';
 }
 
 /** True when the hooks were registered for the version that runs now, in this settings file. */

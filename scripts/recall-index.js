@@ -179,17 +179,40 @@ function stillSame(file, fd, offset, id) {
   } catch { return false; } finally { try { fd2 !== undefined && fs.closeSync(fd2); } catch { /* closed */ } }
 }
 class Rotated extends Error {}
+const ROTATE_LOCK = '.rotate.lock';                 // rotate.js holds it from the rename until the archive is final
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** A rotation in flight (its lock, unless stale like rotate.js treats it). The builder only LOOKS; it never takes it. */
+function rotating(clerkDir) {
+  try { return Date.now() - fs.statSync(path.join(clerkDir, ROTATE_LOCK)).mtimeMs <= LOCK_STALE_MS; } catch { return false; }
+}
+/**
+ * The archives on disk, one source per archive: `x.jsonl` and `x.jsonl.gz` are the SAME records (rotate.js writes the
+ * .gz as a proven copy, then removes the plain file), so the key is the name without .gz and the plain file is read
+ * while it exists. Returns [{key, file, size}] sorted, and a signature of the whole listing.
+ */
+function listing(clerkDir) {
+  const by = new Map();
+  for (const f of fs.readdirSync(clerkDir).filter((x) => ARCHIVE_RE.test(x)).sort()) {
+    const key = f.replace(/\.gz$/, '');
+    if (by.has(key) && f.endsWith('.gz')) continue;      // the plain file is still there: same records
+    let size; try { size = fs.statSync(path.join(clerkDir, f)).size; } catch { continue; }
+    by.set(key, { key, file: f, size });
+  }
+  const list = [...by.values()];
+  return { list, sig: list.map((x) => `${x.file}:${x.size}`).join('|') };
+}
 
 /**
- * Bring the index up to date. Archives are immutable: indexed once by name+size. The live file is read from its
- * last offset; when it is a different file (shrank, or its first bytes changed: rotation) its rows are dropped and
- * it starts over, so a record is never counted twice. Only COMPLETE lines are indexed.
+ * Bring the index up to date as ONE generation (Uran C1): the archive list, archive rows, removals and the live rows
+ * are written in ONE transaction, and just before COMMIT the builder checks that nothing moved underneath: no
+ * rotation in flight, the same archive listing, and the live path still the file it read (or still absent). On any
+ * change it rolls back - readers keep the previous complete snapshot - waits and starts again from a fresh listing.
+ * If it never settles it returns not-ok and writes no stamp, so the refresh stays due. Only COMPLETE lines are indexed.
  */
 function buildIndex(clerkDir, { rebuild = false } = {}) {
   if (!fs.existsSync(clerkDir)) return { ok: false, why: 'no clerk dir' };
   if (!sqlite()) return { ok: false, why: 'node:sqlite unavailable' };
   if (!lock(clerkDir)) return { ok: false, why: 'locked' };
-  const stats = { ok: true, added: 0, sources: 0 };
   let db;
   try {
     if (rebuild) for (const f of [INDEX_FILE, INDEX_FILE + '-wal', INDEX_FILE + '-shm']) { try { fs.unlinkSync(path.join(clerkDir, f)); } catch { /* none */ } }
@@ -199,73 +222,74 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
     const del = ['DELETE FROM hits WHERE src = ?', 'DELETE FROM ep_state WHERE src = ?'].map((q) => db.prepare(q));
     const delEps = db.prepare('DELETE FROM episodes WHERE ep >= ? AND ep < ?');
     // An episode id is <src>#...; '$' sorts right after '#', so [src#, src$) is exactly that source's episodes.
-    const delSrc = (s) => { for (const q of del) q.run(s); delEps.run(s + '#', s + '$'); };
+    const delSrc = (s) => { for (const q of del) q.run(s); delEps.run(s + '#', s + '$'); db.prepare('DELETE FROM sources WHERE name = ?').run(s); };
     const st = { ep: 0, cur: new Map(),
       ins: db.prepare('INSERT INTO hits (text, ts, session, tool, src, ep) VALUES (?, ?, ?, ?, ?, ?)'),
       getState: db.prepare('SELECT ep FROM ep_state WHERE src = ? AND session = ?'),
       setState: db.prepare('INSERT OR REPLACE INTO ep_state (src, session, ep) VALUES (?, ?, ?)'),
       setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
-    const tx = (fn) => { db.exec('BEGIN'); try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } };
-    for (let attempt = 1; ; attempt++) {
+    const live = path.join(clerkDir, 'observations.jsonl');
+    for (let attempt = 1; attempt <= 40; attempt++) {
+      if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
+      if (rotating(clerkDir)) continue;
+      const stats = { ok: true, added: 0, sources: 0 };
+      const gen = listing(clerkDir);
+      let fd = null;
+      try { fd = fs.openSync(live, 'r'); } catch { /* no live log now */ }
+      db.exec('BEGIN');
       try {
-        const names = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f)).sort();
-        for (const name of names) {
-          const full = path.join(clerkDir, name);
-          const size = fs.statSync(full).size;
-          const seen = getSrc.get(name);
-          if (seen && seen.size === size) continue;
-          let buf = fs.readFileSync(full);
-          if (name.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
-          tx(() => {
-            delSrc(name); st.ep = 0; st.cur = new Map();
-            stats.added += addLines(st, name, buf.toString('utf8').split('\n'));
-            setSrc.run(name, size, size, st.ep, null);
-          });
+        for (const a of gen.list) {
+          const seen = getSrc.get(a.key);
+          if (seen && seen.size === a.size && seen.head === a.file) continue;
+          let buf = fs.readFileSync(path.join(clerkDir, a.file));
+          if (a.file.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
+          delSrc(a.key); st.ep = 0; st.cur = new Map();
+          stats.added += addLines(st, a.key, buf.toString('utf8').split('\n'));
+          setSrc.run(a.key, a.size, a.size, st.ep, a.file);   // head = which file of the pair was read
           stats.sources++;
         }
-        // A source whose archive file is gone (pruned) leaves the index too.
-        for (const row of db.prepare("SELECT name FROM sources WHERE name <> 'observations.jsonl'").all()) {
-          if (!names.includes(row.name)) tx(() => { delSrc(row.name); db.prepare('DELETE FROM sources WHERE name = ?').run(row.name); });
-        }
-        const live = path.join(clerkDir, 'observations.jsonl');
-        if (fs.existsSync(live)) {
-          // ONE open file for size, identity, data and the stored fingerprint; before the commit the path must still be
-          // that file, else the transaction is rolled back and the whole build retried from a fresh listing.
-          const fd = fs.openSync(live, 'r');
-          try {
-            const size = fs.fstatSync(fd).size;
-            const seen = getSrc.get('observations.jsonl');
-            let from = seen ? seen.offset : 0;
-            st.ep = seen && seen.ep ? seen.ep : 0; st.cur = new Map();
-            tx(() => {
-              const same = seen && size >= seen.offset && (!seen.offset || (seen.head && idOfFd(fd, seen.offset) === seen.head));
-              if (seen && !same) { delSrc('observations.jsonl'); from = 0; st.ep = 0; }
-              if (size > from) {
-                const buf = Buffer.alloc(size - from);
-                fs.readSync(fd, buf, 0, buf.length, from);
-                const end = buf.lastIndexOf(0x0a);
-                if (end >= 0) {
-                  stats.added += addLines(st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
-                  from += end + 1;
-                }
-              }
-              const id = from ? idOfFd(fd, from) : null;
-                  if (!stillSame(live, fd, from, id)) throw new Rotated('the live log changed during the build');
-              setSrc.run('observations.jsonl', size, from, st.ep, id);
-            });
-          } finally { fs.closeSync(fd); }
+        // A source whose archive is gone (pruned), and rows of older layouts (a '.gz' name as its own source).
+        const keys = new Set(gen.list.map((x) => x.key));
+        for (const row of db.prepare("SELECT name FROM sources WHERE name <> 'observations.jsonl'").all()) if (!keys.has(row.name)) delSrc(row.name);
+        let id = null, from = 0;
+        if (fd !== null) {
+          // ONE open file for size, identity, data and the stored fingerprint.
+          const size = fs.fstatSync(fd).size;
+          const seen = getSrc.get('observations.jsonl');
+          from = seen ? seen.offset : 0;
+          st.ep = seen && seen.ep ? seen.ep : 0; st.cur = new Map();
+          const same = seen && size >= seen.offset && (!seen.offset || (seen.head && idOfFd(fd, seen.offset) === seen.head));
+          if (seen && !same) { delSrc('observations.jsonl'); from = 0; st.ep = 0; }
+          if (size > from) {
+            const buf = Buffer.alloc(size - from);
+            fs.readSync(fd, buf, 0, buf.length, from);
+            const end = buf.lastIndexOf(0x0a);
+            if (end >= 0) {
+              stats.added += addLines(st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
+              from += end + 1;
+            }
+          }
+          id = from ? idOfFd(fd, from) : null;
+          setSrc.run('observations.jsonl', size, from, st.ep, id);
           stats.sources++;
+        } else if (getSrc.get('observations.jsonl')) {
+          delSrc('observations.jsonl');                     // the log is gone and no rotation is in flight
         }
-        break;
+        // The publication boundary: the same generation must still be on disk.
+        const moved = rotating(clerkDir) || listing(clerkDir).sig !== gen.sig ||
+          (fd !== null ? !stillSame(live, fd, from, id) : fs.existsSync(live));
+        if (moved) throw new Rotated('the logs changed during the build');
+        db.exec('COMMIT');
+        stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
+        fs.writeFileSync(path.join(clerkDir, STAMP_FILE), new Date().toISOString());
+        return stats;
       } catch (e) {
-        if (!(e instanceof Rotated) || attempt >= 5) throw e;
-        stats.added = 0; stats.sources = 0;                  // the rolled-back rows are counted again
-      }
+        try { db.exec('ROLLBACK'); } catch { /* committed or none */ }
+        if (!(e instanceof Rotated)) throw e;
+      } finally { if (fd !== null) fs.closeSync(fd); }
     }
-    stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
-    fs.writeFileSync(path.join(clerkDir, STAMP_FILE), new Date().toISOString());
-    return stats;
+    return { ok: false, why: 'rotating' };                    // no stamp: the refresh stays due
   } finally {
     try { db && db.close(); } catch { /* closed */ }
     unlock(clerkDir);
