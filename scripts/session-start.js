@@ -147,6 +147,8 @@ async function main() {
     compressOld(clerkDir);   // gzip plain archives left by v1.0/1.1, a few per start
     // v1.3 recall: bring the search index up to date in the background (never waited for; no-op on old Node).
     try { require('./recall').refreshInBackground(clerkDir, 0); } catch { /* recall is optional */ }
+    // v1.3 auto-update: once a day, in the background, only when update.json exists. Never waited for.
+    try { require('./update').checkInBackground(); } catch { /* updates are optional */ }
 
     // Record session start
     const sessionRecord = {
