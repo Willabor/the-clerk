@@ -297,6 +297,18 @@ test('episodes: rotation drops the live file\'s episodes with its rows (no stale
   assert.strictEqual(indexRows(p, "SELECT 1 FROM episodes WHERE ep LIKE 'observations.jsonl#%'").length, 0);
   assert.strictEqual(indexRows(p, "SELECT 1 FROM episodes WHERE told LIKE 'Fixed:%'").length, 1);
 });
+test('episodes: a turn added later gets a NEW episode (an old hit keeps its own outcome)', () => {
+  const p = episodic(); build(p);
+  fs.appendFileSync(path.join(dirOf(p), 'observations.jsonl'), [
+    rec({ ts: '2026-07-01T11:00:00.000Z', type: 'user_prompt', message: 'order more ribbons' }),
+    rec({ ts: '2026-07-01T11:01:00.000Z', type: 'observation', tool: 'mcp__spike-chat__post_to_chat', summary: 'mcp spike-chat.post_to_chat: {"to":"W","text":"Ribbons ordered"}' }),
+  ].join('\n') + '\n');
+  build(p);
+  const hits = recallCli(p, ['badger', 'printer', 'sensor', '--json']).stdout.trim().split('\n').map((l) => JSON.parse(l));
+  const first = hits.find((h) => h.ask);
+  assert.strictEqual(first.ask, 'why does the badger printer jam');
+  assert.strictEqual(first.told, 'Fixed: cleaned the jam sensor, prints again');
+});
 test('an index from an older schema is rebuilt, not misread', () => {
   const p = episodic();
   const { DatabaseSync } = require('node:sqlite');
