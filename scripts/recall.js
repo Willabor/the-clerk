@@ -66,12 +66,13 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
   const db = ix.openReader(clerkDir);
   if (!db) return [];
   try {
-    const getEp = db.prepare('SELECT ask, told FROM episodes WHERE ep = ?');
+    const getEp = db.prepare('SELECT ask, told, told_ts FROM episodes WHERE ep = ?');
     // Skills are searched apart: a whole SKILL.md is long, so the ranking puts it below short log records and it
     // would never reach the top 200 of 100,000+ log rows.
     const q = ftsQuery(words);
+    // The time cutoff is applied BEFORE the limit: 200 recent matches must not push out an eligible older one.
     const rows = db.prepare(`SELECT text, ts, session, tool, ep, bm25(hits) AS score FROM hits WHERE hits MATCH ? AND tool <> 'SKILL'
-      ORDER BY score LIMIT 200`).all(q)
+      AND (? = '' OR ts < ?) ORDER BY score LIMIT 200`).all(q, before, before)
       .concat(db.prepare(`SELECT text, ts, session, tool, ep, bm25(hits) AS score FROM hits WHERE hits MATCH ? AND tool = 'SKILL'
       ORDER BY score LIMIT 20`).all(q));
     const need = minMatch || Math.min(2, words.length);
@@ -95,6 +96,7 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
       if (seen.has(key) || (r.ep && seen.has(r.ep))) continue;   // one hit per episode: more different stories
       seen.add(key); if (r.ep) seen.add(r.ep);
       const e = r.ep ? getEp.get(r.ep) : null;
+      if (e && before && e.told_ts && e.told_ts >= before) e.told = '';   // a conclusion from the recent hours is in context
       out.push({ ts: r.ts, session: r.session, tool: r.tool, text: redact(r.text).text, matched, score: r.score, ep: r.ep || '',
         ask: e && e.ask ? redact(e.ask).text : '', told: e && e.told ? redact(e.told).text : '', head });
     }

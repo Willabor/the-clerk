@@ -25,7 +25,9 @@ function parseDay(text, now = new Date()) {
   // A date inside a file name or path (jenny-clean-2026-12-13.bundle) is not a question about that day.
   let m = /(?<![\w./-])(20\d\d)-(\d\d)-(\d\d)(?![\w./-])/.exec(s);
   if (m && valid(+m[1], +m[2], +m[3])) return `${m[1]}-${m[2]}-${m[3]}`;
-  const mon = '(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?';
+  // Real month names and abbreviations only: "market 18 items" is not March 18, "maybe 12" is not May 12.
+  const mon = '(january|february|march|april|may|june|july|august|september|october|november|december|'
+    + 'jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\\.?(?![a-z])';
   const yr = '(?:,?\\s*(?:of\\s+)?(20\\d\\d))?';
   let month, day, year;
   if ((m = new RegExp(`\\b${mon}\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b${yr}`).exec(s))) [, month, day, year] = m;
@@ -33,9 +35,12 @@ function parseDay(text, now = new Date()) {
   else return '';
   const mo = MONTHS.indexOf(month.slice(0, 3)) + 1;
   const d = Number(day);
-  let y = year ? Number(year) : now.getUTCFullYear();
-  if (!year && Date.UTC(y, mo - 1, d) > now.getTime()) y -= 1;
-  return valid(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : '';
+  if (year) return valid(Number(year), mo, d) ? `${year}-${pad(mo)}-${pad(d)}` : '';
+  // No year: the latest such day that is not in the future (February 29 looks back to the last leap year).
+  for (let y = now.getUTCFullYear(), i = 0; i < 9; y--, i++) {
+    if (valid(y, mo, d) && Date.UTC(y, mo - 1, d) <= now.getTime()) return `${y}-${pad(mo)}-${pad(d)}`;
+  }
+  return '';
 }
 
 /** That day's requests (oldest first) with each request's reported outcome. [] without node:sqlite or an index. */

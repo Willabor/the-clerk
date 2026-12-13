@@ -117,6 +117,7 @@ function addLines(st, src, lines) {
   for (const line of lines) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;   // a null/odd row must not stop the build
     const session = String(r.session || '');
     if (r.type === 'user_prompt') {
       st.ep++;
@@ -149,11 +150,21 @@ function lock(clerkDir) {
 }
 function unlock(clerkDir) { try { fs.unlinkSync(path.join(clerkDir, LOCK_FILE)); } catch { /* gone */ } }
 
-/** Identity of the live file: "<n>:<sha256 of its first n bytes>", n = min(size, HEAD_BYTES). */
-function headOf(file, size, n = Math.min(size, HEAD_BYTES)) {
+/**
+ * Identity of the live file up to `offset`: the sha256 of its first HEAD_BYTES AND of the HEAD_BYTES that end at
+ * the offset (the last records indexed). A replacement file that starts the same (Uran's A3 case) differs at the
+ * offset, because records carry timestamps. Limit, stated: a replacement equal in both windows but different
+ * between them is not detected; a full-prefix hash would need re-reading the whole file on every build.
+ */
+function idOf(file, offset) {
+  const n = Math.min(offset, HEAD_BYTES);
   const fd = fs.openSync(file, 'r');
-  try { const b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, 0); return n + ':' + crypto.createHash('sha256').update(b).digest('hex'); }
-  finally { fs.closeSync(fd); }
+  try {
+    const a = Buffer.alloc(n); fs.readSync(fd, a, 0, n, 0);
+    const b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, offset - n);
+    const h = (x) => crypto.createHash('sha256').update(x).digest('hex');
+    return offset + ':' + h(a) + ':' + h(b);
+  } finally { fs.closeSync(fd); }
 }
 
 /**
@@ -209,8 +220,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       let from = seen ? seen.offset : 0;
       st.ep = seen && seen.ep ? seen.ep : 0; st.cur = new Map();
       tx(() => {
-        const n = seen && seen.head ? Number(seen.head.split(':')[0]) : 0;
-        const same = seen && size >= seen.offset && (!n || (size >= n && headOf(live, size, n) === seen.head));
+        const same = seen && size >= seen.offset && (!seen.offset || (seen.head && idOf(live, seen.offset) === seen.head));
         if (seen && !same) { delSrc('observations.jsonl'); from = 0; st.ep = 0; }
         if (size > from) {
           const fd = fs.openSync(live, 'r');
@@ -223,7 +233,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
             from += end + 1;
           }
         }
-        setSrc.run('observations.jsonl', size, from, st.ep, from ? headOf(live, size, Math.min(from, HEAD_BYTES)) : null);
+        setSrc.run('observations.jsonl', size, from, st.ep, from ? idOf(live, from) : null);
       });
       stats.sources++;
     }
