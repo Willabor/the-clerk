@@ -13,7 +13,7 @@ const SETTINGS_FILE = path.join(os.homedir(), '.claude', 'settings.json');
 // Every script the hooks need, including the helpers they require (v1.1 installs were hand-copied: the list
 // here had only the four hooks, so a reinstall from this repo would have dropped redaction).
 const SCRIPTS = ['session-start.js', 'capture.js', 'user-prompt.js', 'session-end.js', 'session-close.js',
-  'common.js', 'rotate.js', 'redact.js', 'search.js', 'secure.js', 'harden.js'];
+  'common.js', 'rotate.js', 'redact.js', 'search.js', 'secure.js', 'harden.js', 'recall.js', 'recall-skills.js'];
 const SRC_DIR = path.join(__dirname, 'scripts');
 
 function getHooksConfig() {

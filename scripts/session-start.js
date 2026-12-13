@@ -145,6 +145,8 @@ async function main() {
     // Auto-rotate if file is too large
     maybeRotate(clerkDir);
     compressOld(clerkDir);   // gzip plain archives left by v1.0/1.1, a few per start
+    // v1.3 recall: bring the search index up to date in the background (never waited for; no-op on old Node).
+    try { require('./recall').refreshInBackground(clerkDir, 0); } catch { /* recall is optional */ }
 
     // Record session start
     const sessionRecord = {
@@ -215,6 +217,9 @@ async function main() {
         context += `- Recent work: ${rotationSummary.recent_work.join(' | ')}\n`;
       }
     }
+
+    // v1.3: tell the agent its past work is searchable (the per-message hook only shows the top 5).
+    context += `Past work: node ${__dirname.replace(/\\/g, '/')}/recall.js <words> (also --skills). Run it before scoping or online research.\n`;
 
     if (stats.records <= 1 && !rotationSummary) {
       context = `[CLERK] Online | Project: ${projectName} | First session — recording started\n`;

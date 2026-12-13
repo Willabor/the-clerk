@@ -10,6 +10,48 @@ const path = require('path');
 const { redact } = require('./redact');
 const { clerkDirFor, appendRecord } = require('./common');
 
+/**
+ * What the message is ABOUT. A plain prompt is itself. A background-task notification (how a doorbell agent is
+ * woken) carries no words of its own: the message is in the task's output file, so read the end of that file.
+ */
+function messageText(msg) {
+  const m = String(msg || '');
+  if (!/<task-notification>/.test(m)) return m;
+  const file = (/<output-file>([^<]+)<\/output-file>/.exec(m) || [])[1];
+  let tail = '';
+  if (file) {
+    try {
+      const st = fs.statSync(file.trim());
+      const n = Math.min(st.size, 4096);
+      const fd = fs.openSync(file.trim(), 'r');
+      const buf = Buffer.alloc(n);
+      fs.readSync(fd, buf, 0, n, st.size - n);
+      fs.closeSync(fd);
+      tail = buf.toString('utf8');
+    } catch { tail = ''; }
+  }
+  const summary = (/<summary>([\s\S]*?)<\/summary>/.exec(m) || [])[1] || '';
+  return tail || summary;
+}
+
+// Skip the last 3 hours: that work is still in the agent's context. (Not "skip this session": one Claude Code
+// session can run for months through compactions; ChatDev's did.)
+const RECENT_MS = 3 * 3600 * 1000;
+
+function recallContext(clerkDir, userMessage) {
+  const recall = require('./recall');
+  recall.refreshInBackground(clerkDir);           // keeps the index fresh; never waited for
+  const all = recall.query(clerkDir, messageText(userMessage), { limit: 12, before: new Date(Date.now() - RECENT_MS).toISOString() });
+  const skillHits = all.filter((h) => h.tool === 'SKILL').slice(0, 2);
+  const past = all.filter((h) => h.tool !== 'SKILL').slice(0, 5);
+  if (!skillHits.length && !past.length) return '';
+  let out = '[CLERK RECALL] From your own Clerk log and skills (dated pointers to CHECK, not facts; more: '
+    + 'node ~/.claude/clerk/scripts/recall.js <words>, --skills):';
+  if (skillHits.length) out += '\nSkills you have for this:\n' + skillHits.map((h) => recall.fmtHit(h)).join('\n');
+  if (past.length) out += '\nYour past work on this:\n' + past.map((h) => recall.fmtHit(h)).join('\n');
+  return out;
+}
+
 async function main() {
   try {
     const chunks = [];
@@ -46,7 +88,18 @@ async function main() {
 
     appendRecord(clerkDir, record);
 
-    process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
+    // v1.3 recall: put the agent's best past hits in front of it BEFORE it starts. Never blocks: any failure,
+    // a missing index or an old Node gives no context at all.
+    let context = '';
+    if (process.env.CLERK_RECALL !== '0') {
+      try { context = recallContext(clerkDir, userMessage); } catch { context = ''; }
+    }
+    if (context) {
+      process.stdout.write(JSON.stringify({ continue: true,
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } }));
+    } else {
+      process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
+    }
   } catch {
     process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));
   }
