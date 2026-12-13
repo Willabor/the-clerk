@@ -9,7 +9,7 @@ const path = require('path');
 
 // Every script the hooks need, including the helpers they require.
 const SCRIPTS = ['session-start.js', 'capture.js', 'user-prompt.js', 'session-end.js', 'session-close.js',
-  'common.js', 'rotate.js', 'redact.js', 'search.js', 'secure.js', 'harden.js', 'recall.js', 'recall-skills.js',
+  'common.js', 'rotate.js', 'redact.js', 'search.js', 'secure.js', 'harden.js', 'recall.js', 'recall-skills.js', 'recall-dates.js',
   'hooks.js', 'update.js', 'selftest.js'];
 
 function hooksConfig(scriptsDir) {

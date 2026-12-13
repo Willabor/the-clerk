@@ -44,6 +44,15 @@ function recallContext(clerkDir, userMessage) {
   const recall = require('./recall');
   recall.refreshInBackground(clerkDir);           // keeps the index fresh; never waited for
   const all = recall.query(clerkDir, messageText(userMessage), { limit: 12, before: new Date(Date.now() - RECENT_MS).toISOString() });
+  // A message that names a day ("what did we do on July 18?") gets that day's requests, not a word search.
+  const dates = require('./recall-dates');
+  const day = dates.parseDay(messageText(userMessage));
+  const dayRows = day ? dates.dayRecall(clerkDir, day, { limit: 8 }) : [];
+  if (dayRows.length) {
+    return `[CLERK RECALL] Your work on ${day} (UTC), ${dayRows.length} of ${dayRows[0].total} request(s) from your Clerk log `
+      + `(pointers to CHECK; all of them: node ~/.claude/clerk/scripts/recall-dates.js ${day}):\n`
+      + dayRows.map((h) => dates.fmtDay(h)).join('\n');
+  }
   const skillHits = all.filter((h) => h.tool === 'SKILL').slice(0, 2);
   const past = all.filter((h) => h.tool !== 'SKILL').slice(0, 5);
   if (!skillHits.length && !past.length) return '';

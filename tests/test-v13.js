@@ -338,6 +338,36 @@ test('CLERK_RECALL=0 turns the hook context off', () => {
   assert.ok(r.stdout); // first run (CLERK_RECALL removed) is the control
   assert.deepStrictEqual(JSON.parse(r2.stdout), { continue: true, suppressOutput: true });
 });
+test('dates: a busy day is shown spread from morning to evening, not only its first requests', () => {
+  const p = tmpProject(); const d = dirOf(p); fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'observations.jsonl'), Array.from({ length: 12 }, (_, i) =>
+    rec({ ts: `2026-07-03T${String(8 + i).padStart(2, '0')}:00:00.000Z`, type: 'user_prompt', message: 'request number ' + i })).join('\n') + '\n');
+  build(p);
+  const rows = require(path.join(S, 'recall-dates.js')).dayRecall(d, '2026-07-03', { limit: 4 });
+  assert.deepStrictEqual(rows.map((r) => r.ts.slice(11, 13)), ['08', '11', '14', '17']);
+  assert.strictEqual(rows[0].total, 12);
+});
+test('dates: parseDay reads the usual ways to name a day, and nothing else', () => {
+  const { parseDay } = require(path.join(S, 'recall-dates.js'));
+  const now = new Date('2026-12-13T18:00:00Z');
+  const want = { 'What did we work on on July 18 of 2026?': '2026-07-18', 'july 1': '2026-07-01', '2026-07-01': '2026-07-01',
+    '1st of July 2026': '2026-07-01', 'Sep 3, 2026': '2026-09-03', 'on dec 25': '2025-12-25', 'Feb 30 2026': '',
+    'may I ask something': '', 'version 2026-13-01': '', 'fix the printer': '' };
+  for (const [t, d] of Object.entries(want)) assert.strictEqual(parseDay(t, now), d, t);
+});
+test('dates: a message naming a day lists that day\'s requests with their outcome (not a word search)', () => {
+  const p = episodic();
+  fs.appendFileSync(path.join(dirOf(p), 'observations.jsonl'), rec({ ts: '2026-07-01T11:00:00.000Z', type: 'user_prompt', message: 'order more ribbons' }) + '\n'
+    + rec({ ts: '2026-07-02T09:00:00.000Z', type: 'observation', tool: 'Bash', summary: 'cmd: ls' }) + '\n');
+  build(p);
+  const out = JSON.parse(hook(p, 'what did we do on July 1 2026?').stdout).hookSpecificOutput.additionalContext;
+  assert.match(out, /Your work on 2026-07-01 \(UTC\), 2 of 2 request/);
+  assert.match(out, /10:00 asked: "why does the badger printer jam" -> told: "Fixed: cleaned the jam sensor, prints again"/);
+  assert.match(out, /11:00 asked: "order more ribbons"/);
+  assert.ok(!/task-notification|wake/.test(out), 'a doorbell wake is not a request');
+  const none = hook(p, 'what did we do on July 2 2026?');
+  assert.deepStrictEqual(JSON.parse(none.stdout), { continue: true, suppressOutput: true });
+});
 
 (async () => {
   for (const [name, fn, needs] of queue) {

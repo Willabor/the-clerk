@@ -17,7 +17,7 @@ function fail(why) { process.stderr.write('selftest: ' + why + '\n'); process.ex
 // 1. every file of the install is present and every module loads
 const { SCRIPTS } = require('./hooks');
 for (const f of SCRIPTS) if (!fs.existsSync(path.join(here, f))) fail('missing ' + f);
-for (const m of ['common', 'rotate', 'redact', 'search', 'recall', 'recall-skills', 'hooks', 'update']) {
+for (const m of ['common', 'rotate', 'redact', 'search', 'recall', 'recall-skills', 'recall-dates', 'hooks', 'update']) {
   const src = path.join(here, m + '.js');
   // search.js and recall.js run main() only when started directly, so requiring them is safe.
   try { if (m !== 'search') require(src); } catch (e) { fail(`cannot load ${m}.js: ${e.message}`); }
