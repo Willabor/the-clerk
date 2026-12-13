@@ -30,8 +30,10 @@ function messageText(msg) {
       tail = buf.toString('utf8');
     } catch { tail = ''; }
   }
-  const summary = (/<summary>([\s\S]*?)<\/summary>/.exec(m) || [])[1] || '';
-  return tail || summary;
+  // Only a doorbell WAKE is a message from someone. Any other finished background task (a build, a test run) is
+  // the agent's own work in progress: searching its output gave pure noise (seen on the first real use, 2026-12-13).
+  const wakes = tail.match(/"wake":"[^\n]*/g) || [];
+  return wakes.map((w) => w.replace(/^"wake":"/, '').replace(/"\s*$/, '')).join('\n');
 }
 
 // Skip the last 3 hours: that work is still in the agent's context. (Not "skip this session": one Claude Code

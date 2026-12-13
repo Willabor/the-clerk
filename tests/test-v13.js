@@ -193,6 +193,13 @@ test('hook: a doorbell wake (task notification) is searched by its output file',
   const out = JSON.parse(hook(p, msg).stdout);
   assert.match(out.hookSpecificOutput.additionalContext, /Vaultwarden backup runs nightly/);
 });
+test('hook: a finished background task that is NOT a wake gives no recall (own work, not a message)', () => {
+  const p = seeded(); build(p);
+  const out = path.join(p, 'build.output');
+  fs.writeFileSync(out, 'index ok: vaultwarden backup nas507 records added\n[exited with code 0]\n');
+  const msg = `<task-notification>\n<task-id>b2</task-id>\n<output-file>${out}</output-file>\n<status>completed</status>\n<summary>vaultwarden nas507 backup</summary>\n</task-notification>`;
+  assert.deepStrictEqual(JSON.parse(hook(p, msg).stdout), { continue: true, suppressOutput: true });
+});
 test('hook: a corrupt index never blocks (valid JSON, continue:true)', () => {
   const p = seeded();
   fs.writeFileSync(path.join(dirOf(p), 'recall.db'), 'this is not a database');
