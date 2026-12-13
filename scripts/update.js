@@ -44,6 +44,7 @@ function saveState(s) {
 function due() {
   if (!fs.existsSync(p('update.json'))) return false;
   const st = readJson(p('update-state.json')) || {};
+  if (st.hooks === 'pending') return true;      // a hook registration to retry
   return !st.lastCheck || Date.now() - Date.parse(st.lastCheck) > DAY_MS;
 }
 
@@ -120,8 +121,22 @@ function install(files) {
   fs.rmSync(prev, { recursive: true, force: true });
   if (fs.existsSync(cur)) renameRetry(cur, prev);
   try { renameRetry(stage, cur); } catch (e) { if (fs.existsSync(prev)) renameRetry(prev, cur); throw e; }
-  // A new version may need a hook event the old one did not register.
-  try { require(path.join(cur, 'hooks.js')).ensureHooks(SETTINGS, cur); } catch { /* the scripts are in; hooks stay as they were */ }
+  return registerHooks();
+}
+
+/**
+ * Register the INSTALLED version's hooks, in a new process: a require() here would return the hooks.js this updater
+ * already loaded (the old version), so a hook event new in this version would never be registered (Uran, 03263ccf).
+ * The result is kept in update-state.json; 'pending' is retried by every later check until it succeeds.
+ */
+function registerHooks() {
+  const r = spawnSync(process.execPath, [p('scripts/hooks.js'), '--ensure', SETTINGS, p('scripts')], { encoding: 'utf8', timeout: 30000 });
+  let changed = null;
+  try { changed = JSON.parse(String(r.stdout || '').trim()).changed; } catch { /* not ok */ }
+  if (r.status === 0 && Array.isArray(changed)) { saveState({ hooks: 'ok', hooksError: null }); return { hooks: 'ok', changed }; }
+  const why = r.status === 3 ? 'settings file does not parse' : String(r.stderr || r.error || 'exit ' + r.status).trim().slice(0, 200);
+  saveState({ hooks: 'pending', hooksError: why });
+  return { hooks: 'pending', error: why };
 }
 
 async function check({ force = false } = {}) {
@@ -136,13 +151,21 @@ async function check({ force = false } = {}) {
     const ptr = JSON.parse((await get(`${base}/download/clerk-${channel}.json`)).toString('utf8'));
     if (!/^\d+\.\d+\.\d+$/.test(ptr.version || '') || !/^clerk-\d+\.\d+\.\d+\.json$/.test(ptr.bundle || '')) throw new Error('bad channel pointer');
     const have = installedVersion();
-    if (ptr.version === have) { saveState({ lastCheck: now, result: 'up-to-date', version: have, error: null }); return { result: 'up-to-date', version: have }; }
+    if (ptr.version === have) {
+      const st = readJson(p('update-state.json')) || {};
+      const h = st.hooks === 'pending' ? registerHooks() : { hooks: st.hooks || 'ok' };
+      const result = h.hooks === 'pending' ? 'hooks-pending' : 'up-to-date';
+      saveState({ lastCheck: now, result, version: have, error: h.error || null });
+      return { result, version: have, ...h };
+    }
     const bytes = await get(`${base}/download/${ptr.bundle}`);
     const sig = (await get(`${base}/download/${ptr.bundle}.sig`)).toString('utf8');
     const b = verifyBundle(bytes, sig, cfg.pubkey, ptr.version);
-    install(b.files);
-    saveState({ lastCheck: now, result: 'updated', from: have, version: b.version, error: null });
-    return { result: 'updated', from: have, version: b.version };
+    const h = install(b.files);
+    // The scripts are in, but a version whose hooks did not register is not finished: say so, and retry later.
+    const result = h.hooks === 'ok' ? 'updated' : 'updated-hooks-pending';
+    saveState({ lastCheck: now, result, from: have, version: b.version, error: h.error || null });
+    return { result, from: have, version: b.version, ...h };
   } catch (e) {
     saveState({ lastCheck: now, result: 'failed', error: String(e.message || e).slice(0, 300), version: installedVersion() });
     return { result: 'failed', error: String(e.message || e) };

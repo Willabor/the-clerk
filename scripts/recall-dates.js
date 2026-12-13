@@ -41,13 +41,10 @@ function parseDay(text, now = new Date()) {
 /** That day's requests (oldest first) with each request's reported outcome. [] without node:sqlite or an index. */
 function dayRecall(clerkDir, day, { limit = 8 } = {}) {
   if (!/^\d{4}-\d\d-\d\d$/.test(day)) return [];
-  const recall = require('./recall');
-  const sq = recall.sqlite();
-  const file = path.join(clerkDir, recall.INDEX_FILE);
-  if (!sq || !fs.existsSync(file)) return [];
   let db;
   try {
-    db = new sq.DatabaseSync(file, { readOnly: true });
+    db = require('./recall-index').openReader(clerkDir);
+    if (!db) return [];
     const rows = db.prepare(`SELECT h.text, h.ts, h.tool, h.ep, e.told FROM hits h LEFT JOIN episodes e ON e.ep = h.ep
       WHERE h.tool = 'USER' AND h.ts >= ? AND h.ts < ? ORDER BY h.ts`).all(day, day + 'T99');
     // Spread over the day rather than the first N: a day's story has a morning and an evening.

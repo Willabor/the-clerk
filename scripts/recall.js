@@ -26,15 +26,11 @@ const path = require('path');
 const zlib = require('zlib');
 const { redact } = require('./redact');
 const skills = require('./recall-skills');
+const ix = require('./recall-index');
+const { sqlite, docOf, readable, buildIndex, refreshInBackground, INDEX_FILE } = ix;
 
-const INDEX_FILE = 'recall.db';
-const LOCK_FILE = 'recall.lock';
-const LOCK_STALE_MS = 10 * 60 * 1000;
-const TEXT_MAX = 1500;          // chars of one record kept in the index
 const SHOW_MAX = 300;           // chars of one hit shown to the agent
-const SCHEMA = 2;
-const EP_TEXT = 300;    // chars kept of an episode's request and conclusion
-const ARCHIVE_RE = /^observations_archive_.*\.jsonl(\.gz)?$/;
+const { ARCHIVE_RE } = ix;
 
 const STOP = new Set(('the and for are but not you all any can had her was one our out has him his how its may new now ' +
   'old see two way who did get let put say she too use with that this from have they will your what when been were ' +
@@ -42,176 +38,6 @@ const STOP = new Set(('the and for are but not you all any can had her was one o
   'should after before because while where here want need know think yes okay please thanks thank going doing done ' +
   'really actually right now still each other these those does dont cant wont lets give tell take come them able ' +
   'task notification output file tool use summary status completed exit code wake').split(' '));
-
-/** Load node:sqlite without printing the ExperimentalWarning into a hook's output. Null when unavailable. */
-function sqlite() {
-  if (process.env.CLERK_TEST_NO_SQLITE === '1') return null;   // test seam: behave like Node 18/20
-  const orig = process.emitWarning;
-  process.emitWarning = function (w, ...a) {
-    const s = String(w && w.message || w);
-    if (/SQLite/i.test(s) || a[0] === 'ExperimentalWarning' || (a[0] && a[0].type === 'ExperimentalWarning')) return;
-    return orig.call(process, w, ...a);
-  };
-  try { return require('node:sqlite'); } catch { return null; } finally { process.emitWarning = orig; }
-}
-
-function open(clerkDir, { create = false } = {}) {
-  const sq = sqlite();
-  if (!sq) return null;
-  const file = path.join(clerkDir, INDEX_FILE);
-  if (!create && !fs.existsSync(file)) return null;
-  let db = new sq.DatabaseSync(file);
-  // Schema 2 added episodes. An older index is thrown away and rebuilt (it is only a cache of the log).
-  const ver = db.prepare('PRAGMA user_version').get().user_version;
-  const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
-  if (!empty && ver < SCHEMA) {
-    db.close();
-    if (!create) return null;
-    fs.unlinkSync(file);
-    db = new sq.DatabaseSync(file);
-  }
-  db.exec(`PRAGMA busy_timeout = 2000;
-    CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
-      src UNINDEXED, ep UNINDEXED, tokenize = 'unicode61');
-    CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER, ep INTEGER);
-    CREATE TABLE IF NOT EXISTS episodes (ep TEXT PRIMARY KEY, ask TEXT, ask_ts TEXT, told TEXT, told_ts TEXT);
-    PRAGMA user_version = ${SCHEMA};`);
-  if (create && process.platform !== 'win32') { try { fs.chmodSync(file, 0o600); } catch { /* best effort */ } }
-  return db;
-}
-
-/** The searchable text of one record, or null for records worth nothing (notifications, markers). */
-function docOf(r) {
-  if (!r || typeof r !== 'object') return null;
-  let text;
-  if (r.type === 'user_prompt') {
-    const m = String(r.message || '');
-    if (/^\s*<task-notification>/.test(m) || !m.trim()) return null;
-    text = 'USER: ' + m;
-  } else if (r.type === 'observation') {
-    text = [r.summary, r.response || r.response_preview].filter(Boolean).join(' | ');
-  } else return null;
-  text = redact(text.slice(0, TEXT_MAX * 2)).text.slice(0, TEXT_MAX);
-  return { text, ts: r.ts || '', session: r.session || '', tool: r.type === 'user_prompt' ? 'USER' : (r.tool || '?') };
-}
-
-/**
- * An EPISODE is one turn: everything from one user prompt (or wake) to the next. It gives a hit its story: what was
- * asked, and what the agent finally told someone (the last chat message of the turn = the conclusion, and usually
- * whether it worked). Episode ids are <source>#<n>; the live file's counter is kept in `sources`.
- */
-const CHAT_TOOL = /post_to_chat|send_message|SendMessage|reply/;
-function addLines(db, st, src, lines) {
-  let n = 0;
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let r; try { r = JSON.parse(line); } catch { continue; }
-    if (r.type === 'user_prompt') {
-      st.ep++;
-      const m = String(r.message || '');
-      if (!/^\s*<task-notification>/.test(m) && m.trim()) {
-        st.setAsk.run(src + '#' + st.ep, redact(m.slice(0, EP_TEXT * 2)).text.slice(0, EP_TEXT), r.ts || '');
-      }
-    }
-    const d = docOf(r);
-    if (!d) continue;
-    const ep = src + '#' + st.ep;
-    st.ins.run(d.text, d.ts, d.session, d.tool, src, ep);
-    if (CHAT_TOOL.test(d.tool)) st.setTold.run(ep, readable(d.text).slice(0, EP_TEXT), d.ts);
-    n++;
-  }
-  return n;
-}
-
-/** Take the lock; false when another indexer holds a fresh one. */
-function lock(clerkDir) {
-  const f = path.join(clerkDir, LOCK_FILE);
-  try { fs.writeFileSync(f, String(process.pid), { flag: 'wx' }); return true; } catch { /* exists */ }
-  try {
-    if (Date.now() - fs.statSync(f).mtimeMs > LOCK_STALE_MS) { fs.unlinkSync(f); return lock(clerkDir); }
-  } catch { /* raced */ }
-  return false;
-}
-function unlock(clerkDir) { try { fs.unlinkSync(path.join(clerkDir, LOCK_FILE)); } catch { /* gone */ } }
-
-/**
- * Bring the index up to date. Archives are immutable: indexed once by name+size. The live file is read from its
- * last offset; when it shrank (rotation moved its records into an archive) its rows are dropped and it starts over,
- * so a record is never counted twice. Only COMPLETE lines are indexed: a half-written last line waits for next time.
- */
-function buildIndex(clerkDir, { rebuild = false } = {}) {
-  if (!fs.existsSync(clerkDir)) return { ok: false, why: 'no clerk dir' };
-  if (!sqlite()) return { ok: false, why: 'node:sqlite unavailable' };
-  if (!lock(clerkDir)) return { ok: false, why: 'locked' };
-  const stats = { ok: true, added: 0, sources: 0 };
-  let db;
-  try {
-    if (rebuild) { try { fs.unlinkSync(path.join(clerkDir, INDEX_FILE)); } catch { /* none */ } }
-    db = open(clerkDir, { create: true });
-    const getSrc = db.prepare('SELECT size, offset, ep FROM sources WHERE name = ?');
-    const setSrc = db.prepare('INSERT OR REPLACE INTO sources (name, size, offset, ep) VALUES (?, ?, ?, ?)');
-    const delHits = db.prepare('DELETE FROM hits WHERE src = ?');
-    const delEps = db.prepare('DELETE FROM episodes WHERE ep >= ? AND ep < ?');
-    // An episode id is <src>#<n>; '$' sorts right after '#', so [src#, src$) is exactly that source's episodes.
-    const delSrc = { run: (s) => { delHits.run(s); delEps.run(s + '#', s + '$'); } };
-    const st = { ep: 0,
-      ins: db.prepare('INSERT INTO hits (text, ts, session, tool, src, ep) VALUES (?, ?, ?, ?, ?, ?)'),
-      setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
-      setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
-    const names = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f)).sort();
-    for (const name of names) {
-      const full = path.join(clerkDir, name);
-      const size = fs.statSync(full).size;
-      const seen = getSrc.get(name);
-      if (seen && seen.size === size) continue;
-      let buf = fs.readFileSync(full);
-      if (name.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
-      db.exec('BEGIN');
-      try {
-        delSrc.run(name);
-        st.ep = 0;
-        stats.added += addLines(db, st, name, buf.toString('utf8').split('\n'));
-        setSrc.run(name, size, size, st.ep);
-        db.exec('COMMIT');
-      } catch (e) { db.exec('ROLLBACK'); throw e; }
-      stats.sources++;
-    }
-    // A source whose archive file is gone (pruned) leaves the index too.
-    for (const row of db.prepare("SELECT name FROM sources WHERE name <> 'observations.jsonl'").all()) {
-      if (!names.includes(row.name)) { delSrc.run(row.name); db.prepare('DELETE FROM sources WHERE name = ?').run(row.name); }
-    }
-    const live = path.join(clerkDir, 'observations.jsonl');
-    if (fs.existsSync(live)) {
-      const size = fs.statSync(live).size;
-      const seen = getSrc.get('observations.jsonl');
-      let from = seen ? seen.offset : 0;
-      st.ep = seen && seen.ep ? seen.ep : 0;
-      db.exec('BEGIN');
-      try {
-        if (seen && size < seen.offset) { delSrc.run('observations.jsonl'); from = 0; st.ep = 0; }
-        if (size > from) {
-          const fd = fs.openSync(live, 'r');
-          const buf = Buffer.alloc(size - from);
-          fs.readSync(fd, buf, 0, buf.length, from);
-          fs.closeSync(fd);
-          const end = buf.lastIndexOf(0x0a);
-          if (end >= 0) {
-            stats.added += addLines(db, st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
-            from += end + 1;
-          }
-        }
-        setSrc.run('observations.jsonl', size, from, st.ep);
-        db.exec('COMMIT');
-      } catch (e) { db.exec('ROLLBACK'); throw e; }
-      stats.sources++;
-    }
-    stats.skills = skills.indexSkills(db, clerkDir);
-    return stats;
-  } finally {
-    try { db && db.close(); } catch { /* closed */ }
-    unlock(clerkDir);
-  }
-}
 
 /** Key words of a message: distinct, not stop words, longest first (they carry the most meaning), at most 12. */
 function keywords(text) {
@@ -237,7 +63,7 @@ function ftsQuery(words) {
 function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
   const words = keywords(text);
   if (!words.length) return [];
-  const db = open(clerkDir);
+  const db = ix.openReader(clerkDir);
   if (!db) return [];
   try {
     const getEp = db.prepare('SELECT ask, told FROM episodes WHERE ep = ?');
@@ -280,16 +106,6 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
 }
 
 /** Readable form of a hit: a message's own text instead of its JSON call, long paths cut to their last parts. */
-function readable(text) {
-  let t = String(text || '');
-  const msg = /"text":"((?:[^"\\]|\\.)*)/.exec(t);
-  // A cut-off record has no closing quote: keep the message, drop the start of the response glued after it.
-  if (msg) { try { t = JSON.parse('"' + msg[1] + '"'); } catch { t = msg[1].split(' | ')[0].replace(/\\n/g, ' '); } }
-  t = t.replace(/^mcp [\w.-]+: /, '').replace(/^cmd: /, '$ ');
-  t = t.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'|\\/]+){4,}/g, (m) => '…/' + m.split(/[\\/]/).filter(Boolean).slice(-2).join('/'));
-  return t.replace(/\s+/g, ' ').trim();
-}
-
 // Conclusions read better than raw commands: what the agent TOLD someone, or was told, or wrote down.
 function weight(tool) { return /^USER$|post_to_chat|write_plan|^Write$|^Edit$/.test(tool) ? 0.5 : 0; }
 
@@ -329,21 +145,6 @@ async function scan(clerkDir, text, limit) {
   }
   best.sort((a, b) => b.matched.length - a.matched.length || (a.ts < b.ts ? 1 : -1));
   return best.slice(0, limit);
-}
-
-/** Start a detached refresh when the index is older than maxAgeMs (or missing). Never waits for it. */
-function refreshInBackground(clerkDir, maxAgeMs = 10 * 60 * 1000) {
-  try {
-    if (!sqlite()) return false;
-    const file = path.join(clerkDir, INDEX_FILE);
-    if (fs.existsSync(file) && Date.now() - fs.statSync(file).mtimeMs < maxAgeMs) return false;
-    if (fs.existsSync(path.join(clerkDir, LOCK_FILE))) return false;
-    const { spawn } = require('child_process');
-    const child = spawn(process.execPath, [__filename, '--index', '--dir', clerkDir],
-      { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, CLERK_OFF: '1' } });
-    child.unref();
-    return true;
-  } catch { return false; }
 }
 
 async function main() {
