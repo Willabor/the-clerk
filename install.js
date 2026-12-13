@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * The Clerk — Installer
- * Copies hook scripts to ~/.claude/clerk/scripts/ and registers hooks in settings.json
+ * Installs the scripts as ~/.claude/clerk/versions/<v>/ behind the launcher ~/.claude/clerk/run.js, and registers hooks
  */
 
 const fs = require('fs');
@@ -9,11 +9,10 @@ const path = require('path');
 const os = require('os');
 
 const CLERK_HOME = process.env.CLERK_HOME || path.join(os.homedir(), '.claude', 'clerk');
-const CLERK_DIR = path.join(CLERK_HOME, 'scripts');
 const SETTINGS_FILE = process.env.CLERK_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
 const SRC_DIR = path.join(__dirname, 'scripts');
 // The script list and the hook registration live in scripts/hooks.js, shared with the auto-updater.
-const { SCRIPTS, ensureHooks } = require('./scripts/hooks');
+const { SCRIPTS } = require('./scripts/hooks');
 const VERSION = require('./package.json').version;
 
 /** --update-url <url> --update-pubkey <64 hex> [--channel stable|test]: turn on auto-update (v1.3). */
@@ -33,32 +32,23 @@ function install() {
   console.log('  ========================');
   console.log('');
 
-  // 1. Create scripts directory
-  fs.mkdirSync(CLERK_DIR, { recursive: true });
-  console.log(`  [1/4] Created ${CLERK_DIR}`);
-
-  // 2. Copy scripts
-  let copied = 0;
+  // 1-3. Install as versions/<v> behind the stable launcher run.js (scripts/versions.js): self-tested, probed in a
+  //      new process, made active, hooks pointed at run.js. An existing scripts/ folder (v1.2) is never touched, so
+  //      a stop at any point leaves the hooks with a working copy.
+  const files = {};
   for (const script of SCRIPTS) {
     const src = path.join(SRC_DIR, script);
-    const dest = path.join(CLERK_DIR, script);
-    if (!fs.existsSync(src)) {
-      console.log(`  WARNING: ${script} not found in ${SRC_DIR}`);
-      continue;
-    }
-    fs.copyFileSync(src, dest);
-    copied++;
+    if (!fs.existsSync(src)) throw new Error(`${script} not found in ${SRC_DIR}`);
+    files[script] = fs.readFileSync(src);
   }
-  console.log(`  [2/4] Copied ${copied} scripts (v${VERSION})`);
-
-  // The installed version, read by the auto-updater (scripts/update.js).
-  fs.writeFileSync(path.join(CLERK_DIR, 'VERSION'), VERSION + '\n');
-
-  // 3. Register hooks (per event, only where the Clerk has none: never rewrites other hooks)
-  const added = ensureHooks(SETTINGS_FILE, CLERK_DIR);
-  if (added === null) console.log('  [3/4] WARNING: settings.json does not parse — hooks NOT registered (fix it and re-run)');
-  else if (added.length) console.log(`  [3/4] Registered hooks in settings.json: ${added.join(', ')}`);
-  else console.log('  [3/4] Hooks already registered in settings.json — updating scripts only');
+  files.VERSION = VERSION + '\n';
+  fs.mkdirSync(CLERK_HOME, { recursive: true });
+  const h = require('./scripts/versions').installVersion(CLERK_HOME, VERSION, files, SETTINGS_FILE);
+  console.log(`  [1/4] Installed v${VERSION}: ${SCRIPTS.length} scripts in ${path.join(CLERK_HOME, 'versions', VERSION)}`);
+  console.log(`  [2/4] Active version v${VERSION} (launcher ${path.join(CLERK_HOME, 'run.js')})`);
+  if (h.hooks !== 'ok') console.log(`  [3/4] WARNING: hooks NOT registered (${h.error}) � fix settings.json and re-run`);
+  else if (h.changed.length) console.log(`  [3/4] Hooks registered/updated in settings.json: ${h.changed.join(', ')}`);
+  else console.log('  [3/4] Hooks already registered in settings.json');
 
   // Auto-update (v1.3): only when asked for. Without update.json the Clerk never contacts any server.
   const up = updateArgs(process.argv.slice(2));

@@ -48,7 +48,7 @@ function recallContext(clerkDir, userMessage) {
   const dayRows = day ? dates.dayRecall(clerkDir, day, { limit: 8 }) : [];
   if (dayRows.length) {
     return `[CLERK RECALL] Your work on ${day} (UTC), ${dayRows.length} of ${dayRows[0].total} request(s) from your Clerk log `
-      + `(pointers to CHECK; all of them: node ~/.claude/clerk/scripts/recall-dates.js ${day}):\n`
+      + `(pointers to CHECK; all of them: node ~/.claude/clerk/run.js recall-dates.js ${day}):\n`
       + dayRows.map((h) => dates.fmtDay(h)).join('\n');
   }
   const all = recall.query(clerkDir, text, { limit: 12, before: new Date(Date.now() - RECENT_MS).toISOString() });
@@ -56,7 +56,7 @@ function recallContext(clerkDir, userMessage) {
   const past = all.filter((h) => h.tool !== 'SKILL').slice(0, 5);
   if (!skillHits.length && !past.length) return '';
   let out = '[CLERK RECALL] From your own Clerk log and skills (dated pointers to CHECK, not facts; more: '
-    + 'node ~/.claude/clerk/scripts/recall.js <words>, --skills):';
+    + 'node ~/.claude/clerk/run.js recall.js <words>, --skills):';
   if (skillHits.length) out += '\nSkills you have for this:\n' + skillHits.map((h) => recall.fmtHit(h)).join('\n');
   if (past.length) out += '\nYour past work on this:\n' + past.map((h) => recall.fmtHit(h)).join('\n');
   return out;

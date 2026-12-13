@@ -34,7 +34,8 @@ const SAFE_FILE = /^(?:[a-z0-9-]+\.js|VERSION)$/;
 
 const p = (f) => path.join(HOME, f);
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
-function installedVersion() { try { return fs.readFileSync(p('scripts/VERSION'), 'utf8').trim(); } catch { return ''; } }
+const V = require('./versions');
+function installedVersion() { return V.runningVersion(HOME); }
 
 function saveState(s) {
   try { fs.writeFileSync(p('update-state.json'), JSON.stringify({ ...readJson(p('update-state.json')), ...s }, null, 2)); } catch { /* best effort */ }
@@ -85,7 +86,7 @@ function verifyBundle(bytes, sigHex, pubHex, wantVersion) {
     files[name] = buf;
   }
   const { SCRIPTS } = require(path.join(__dirname, 'hooks'));   // the RUNNING version's idea of a complete install
-  for (const need of ['VERSION', 'selftest.js', 'hooks.js', 'update.js']) if (!files[need]) throw new Error('bundle lacks ' + need);
+  for (const need of ['VERSION', 'selftest.js', 'hooks.js', 'update.js', 'run.js', 'versions.js']) if (!files[need]) throw new Error('bundle lacks ' + need);
   if (Object.keys(files).filter((f) => f.endsWith('.js')).length < Math.min(SCRIPTS.length, 10)) throw new Error('bundle is incomplete');
   return { version: b.version, files };
 }
@@ -97,46 +98,15 @@ function lock() {
 }
 
 /**
- * Rename with retries. On Windows a folder that was just written (or scanned by antivirus) can refuse a rename for
- * a moment with EPERM/EBUSY/EACCES; that is not a reason to give up an update.
+ * Install a verified version through versions.js: a new folder, self-tested, probed through the stable launcher in a
+ * new process, then made active with the old one kept as the fallback. The running folder is never moved (Uran B2).
  */
-function renameRetry(from, to) {
-  for (let i = 0; ; i++) {
-    try { return fs.renameSync(from, to); } catch (e) {
-      if (i >= 9 || !/EPERM|EBUSY|EACCES/.test(e.code || '')) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
-    }
-  }
-}
+function install(files, version) { return V.installVersion(HOME, version, files, SETTINGS); }
 
-/** Stage, self-test, swap. The only step that changes the running install is the pair of renames at the end. */
-function install(files) {
-  const stage = p('scripts.new');
-  fs.rmSync(stage, { recursive: true, force: true });
-  fs.mkdirSync(stage, { recursive: true });
-  for (const [name, buf] of Object.entries(files)) fs.writeFileSync(path.join(stage, name), buf);
-  const t = spawnSync(process.execPath, [path.join(stage, 'selftest.js')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, CLERK_OFF: '' } });
-  if (t.status !== 0) { fs.rmSync(stage, { recursive: true, force: true }); throw new Error('self-test failed: ' + String(t.stderr || t.stdout || t.error).trim().slice(0, 300)); }
-  const cur = p('scripts'); const prev = p('scripts.prev');
-  fs.rmSync(prev, { recursive: true, force: true });
-  if (fs.existsSync(cur)) renameRetry(cur, prev);
-  try { renameRetry(stage, cur); } catch (e) { if (fs.existsSync(prev)) renameRetry(prev, cur); throw e; }
-  return registerHooks();
-}
-
-/**
- * Register the INSTALLED version's hooks, in a new process: a require() here would return the hooks.js this updater
- * already loaded (the old version), so a hook event new in this version would never be registered (Uran, 03263ccf).
- * The result is kept in update-state.json; 'pending' is retried by every later check until it succeeds.
- */
 function registerHooks() {
-  const r = spawnSync(process.execPath, [p('scripts/hooks.js'), '--ensure', SETTINGS, p('scripts')], { encoding: 'utf8', timeout: 30000 });
-  let changed = null;
-  try { changed = JSON.parse(String(r.stdout || '').trim()).changed; } catch { /* not ok */ }
-  if (r.status === 0 && Array.isArray(changed)) { saveState({ hooks: 'ok', hooksError: null }); return { hooks: 'ok', changed }; }
-  const why = r.status === 3 ? 'settings file does not parse' : String(r.stderr || r.error || 'exit ' + r.status).trim().slice(0, 200);
-  saveState({ hooks: 'pending', hooksError: why });
-  return { hooks: 'pending', error: why };
+  const h = V.registerHooks(HOME, SETTINGS);
+  saveState(h.hooks === 'ok' ? { hooks: 'ok', hooksError: null } : { hooks: 'pending', hooksError: h.error });
+  return h;
 }
 
 async function check({ force = false } = {}) {
@@ -151,6 +121,12 @@ async function check({ force = false } = {}) {
     const ptr = JSON.parse((await get(`${base}/download/clerk-${channel}.json`)).toString('utf8'));
     if (!/^\d+\.\d+\.\d+$/.test(ptr.version || '') || !/^clerk-\d+\.\d+\.\d+\.json$/.test(ptr.bundle || '')) throw new Error('bad channel pointer');
     const have = installedVersion();
+    const st0 = readJson(p('update-state.json')) || {};
+    // A version that failed its self-test or probe here is not tried again by itself (no loop); --force retries.
+    if (!force && st0.failedVersion === ptr.version && ptr.version !== have) {
+      saveState({ lastCheck: now, result: 'skipped-failed', version: have, error: st0.error || null });
+      return { result: 'skipped-failed', version: have, failed: ptr.version };
+    }
     if (ptr.version === have) {
       const st = readJson(p('update-state.json')) || {};
       const h = st.hooks === 'pending' ? registerHooks() : { hooks: st.hooks || 'ok' };
@@ -161,7 +137,10 @@ async function check({ force = false } = {}) {
     const bytes = await get(`${base}/download/${ptr.bundle}`);
     const sig = (await get(`${base}/download/${ptr.bundle}.sig`)).toString('utf8');
     const b = verifyBundle(bytes, sig, cfg.pubkey, ptr.version);
-    const h = install(b.files);
+    let h;
+    try { h = install(b.files, b.version); } catch (e) { saveState({ failedVersion: b.version }); throw e; }
+    if (h.hooks === 'ok') saveState({ hooks: 'ok', hooksError: null, failedVersion: null });
+    else saveState({ hooks: 'pending', hooksError: h.error, failedVersion: null });
     // The scripts are in, but a version whose hooks did not register is not finished: say so, and retry later.
     const result = h.hooks === 'ok' ? 'updated' : 'updated-hooks-pending';
     saveState({ lastCheck: now, result, from: have, version: b.version, error: h.error || null });

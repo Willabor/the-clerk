@@ -60,15 +60,18 @@ async function setup() {
   };
   const settings = path.join(home, 'settings.json');
   const run = (args = ['--check', '--force']) => new Promise((resolve) => {
-    const c = spawn(process.execPath, [path.join(home, 'scripts', 'update.js'), ...args],
+    // As session-start starts it: through the launcher once there is one, else the pre-launcher folder.
+    const entry = fs.existsSync(path.join(home, 'run.js')) ? [path.join(home, 'run.js'), 'update.js'] : [path.join(home, 'scripts', 'update.js')];
+    const c = spawn(process.execPath, [...entry, ...args],
       { env: { ...process.env, CLERK_HOME: home, CLERK_SETTINGS: settings, CLERK_OFF: '' } });
     let out = ''; c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { out += d; });
     c.on('close', (code) => resolve({ code, out }));
   });
-  const version = () => fs.readFileSync(path.join(home, 'scripts', 'VERSION'), 'utf8').trim();
+  const version = () => require(path.join(S, 'versions.js')).runningVersion(home);
+  const active = () => { try { return JSON.parse(fs.readFileSync(path.join(home, 'active.json'), 'utf8')); } catch { return null; } };
   const snapshot = () => fs.readdirSync(path.join(home, 'scripts')).sort().map((f) => f + ':' + sha(fs.readFileSync(path.join(home, 'scripts', f)))).join('|');
   const state = () => JSON.parse(fs.readFileSync(path.join(home, 'update-state.json'), 'utf8'));
-  return { home, srv, server, publish, run, version, snapshot, state, settings, close: () => server.close() };
+  return { home, srv, server, publish, run, version, active, snapshot, state, settings, close: () => server.close() };
 }
 
 /** A refused update must leave everything as it was. */
@@ -77,7 +80,9 @@ async function refused(t, why) {
   const r = await t.run();
   assert.strictEqual(t.version(), '1.3.0', 'version changed');
   assert.strictEqual(t.snapshot(), before, 'running scripts changed');
-  assert.ok(!fs.existsSync(path.join(t.home, 'scripts.new')), 'staging folder left behind');
+  assert.strictEqual(t.active(), null, 'a version was made active');
+  const vs = fs.existsSync(path.join(t.home, 'versions')) ? fs.readdirSync(path.join(t.home, 'versions')) : [];
+  assert.deepStrictEqual(vs.filter((n) => n.startsWith('.stage-') || fs.existsSync(path.join(t.home, 'versions', n, '.complete'))), [], 'staging or a complete version left behind');
   assert.strictEqual(t.state().result, 'failed', r.out);
   assert.match(t.state().error, why);
 }
@@ -89,14 +94,17 @@ test('a signed newer version is installed; the old one is kept; hooks registered
     const r = await t.run();
     assert.strictEqual(r.code, 0, r.out);
     assert.strictEqual(t.version(), '1.3.1');
-    assert.strictEqual(fs.readFileSync(path.join(t.home, 'scripts.prev', 'VERSION'), 'utf8').trim(), '1.3.0');
+    // The pre-launcher copy is never touched: it stays the launcher's last fallback.
+    assert.strictEqual(fs.readFileSync(path.join(t.home, 'scripts', 'VERSION'), 'utf8').trim(), '1.3.0');
     assert.strictEqual(t.state().result, 'updated');
     const hooksOf = () => JSON.parse(fs.readFileSync(t.settings, 'utf8')).hooks;
-    assert.match(JSON.stringify(hooksOf().UserPromptSubmit), /scripts\/user-prompt\.js/);
+    assert.match(JSON.stringify(hooksOf().UserPromptSubmit), /run\.js user-prompt\.js/);
+    assert.strictEqual(hooksOf().UserPromptSubmit[0].hooks[0].timeout, 5, 'timeout in seconds');
     const again = await t.run();
     assert.strictEqual(t.state().result, 'up-to-date', again.out);
     const b2 = bundle('1.3.2'); t.publish('1.3.2', b2, sign(b2));
     await t.run(); assert.strictEqual(t.version(), '1.3.2');
+    assert.deepStrictEqual([t.active().active, t.active().previous], ['1.3.2', '1.3.1']);
     for (const [ev, list] of Object.entries(hooksOf())) assert.strictEqual(list.length, 1, ev + ' registered twice after two updates');
   } finally { t.close(); }
 });

@@ -30,7 +30,8 @@ function uninstall() {
             settings.hooks[event] = settings.hooks[event].filter(handler => {
               if (!handler.hooks) return true;
               handler.hooks = handler.hooks.filter(h => {
-                return !h.command || !h.command.includes('clerk/scripts/');
+                // v1.2 entries run clerk/scripts/<file>; v1.3 entries run the launcher clerk/run.js
+                return !h.command || !/clerk[\\/](scripts[\\/]|run\.js)/.test(h.command);
               });
               return handler.hooks.length > 0;
             });
