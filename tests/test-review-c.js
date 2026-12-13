@@ -173,3 +173,14 @@ test('storage error while publishing: the next due check installs the same relea
     assert.strictEqual(c.result, 'updated', JSON.stringify(c));
   } finally { s.close(); }
 });
+
+test('R2 after a clean update the receipt is current: a second check the same day does nothing (not-due)', async () => {
+  const h = B.v12Home(); assert.strictEqual(B.install(h).status, 0);
+  const { s, url } = await B.server((d) => B.pub(d, '1.3.1', B.bundle('1.3.1')));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: B.pubHex }));
+    assert.strictEqual((await B.check(h)).result, 'updated');
+    const again = await B.checkWith(h, ['--check']);
+    assert.strictEqual(again.result, 'not-due', JSON.stringify(again));
+  } finally { s.close(); }
+});
