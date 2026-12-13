@@ -46,7 +46,7 @@ function install() {
   const h = require('./scripts/versions').installVersion(CLERK_HOME, VERSION, files, SETTINGS_FILE);
   console.log(`  [1/4] Installed v${VERSION}: ${SCRIPTS.length} scripts in ${path.join(CLERK_HOME, 'versions', VERSION)}`);
   console.log(`  [2/4] Active version v${VERSION} (launcher ${path.join(CLERK_HOME, 'run.js')})`);
-  if (h.hooks !== 'ok') console.log(`  [3/4] WARNING: hooks NOT registered (${h.error}) — fix settings.json and re-run`);
+  if (h.hooks !== 'ok') console.log(`  [3/4] WARNING: hooks NOT registered (${h.error}) â€” fix settings.json and re-run`);
   else if (h.changed.length) console.log(`  [3/4] Hooks registered/updated in settings.json: ${h.changed.join(', ')}`);
   else console.log('  [3/4] Hooks already registered in settings.json');
 

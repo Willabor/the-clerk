@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * CLERK — the recall hint for one prompt (v1.3), run by user-prompt.js as a child process under a time budget.
+ * CLERK â€” the recall hint for one prompt (v1.3), run by user-prompt.js as a child process under a time budget.
  * stdin: {"clerkDir": "...", "message": "..."}; stdout: the hint text (empty = no hint). Exit 0 always on a normal
  * answer; the parent treats anything else, or a timeout, as "no hint".
  */

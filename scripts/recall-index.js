@@ -156,16 +156,29 @@ function unlock(clerkDir) { try { fs.unlinkSync(path.join(clerkDir, LOCK_FILE));
  * offset, because records carry timestamps. Limit, stated: a replacement equal in both windows but different
  * between them is not detected; a full-prefix hash would need re-reading the whole file on every build.
  */
-function idOf(file, offset) {
+function idOfFd(fd, offset) {
   const n = Math.min(offset, HEAD_BYTES);
-  const fd = fs.openSync(file, 'r');
-  try {
-    const a = Buffer.alloc(n); fs.readSync(fd, a, 0, n, 0);
-    const b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, offset - n);
-    const h = (x) => crypto.createHash('sha256').update(x).digest('hex');
-    return offset + ':' + h(a) + ':' + h(b);
-  } finally { fs.closeSync(fd); }
+  const a = Buffer.alloc(n); fs.readSync(fd, a, 0, n, 0);
+  const b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, offset - n);
+  const h = (x) => crypto.createHash('sha256').update(x).digest('hex');
+  return offset + ':' + h(a) + ':' + h(b);
 }
+
+/**
+ * Is the path still the file we hold open (same file, same bytes at our windows)? A rotation during the build
+ * renames it away and starts a new file under the same name (Uran R1a).
+ */
+function stillSame(file, fd, offset, id) {
+  let fd2;
+  try {
+    fd2 = fs.openSync(file, 'r');
+    const a = fs.fstatSync(fd), b = fs.fstatSync(fd2);
+    if (a.ino && b.ino && (a.ino !== b.ino || a.dev !== b.dev)) return false;
+    if (b.size < offset) return false;
+    return !offset || idOfFd(fd2, offset) === id;
+  } catch { return false; } finally { try { fd2 !== undefined && fs.closeSync(fd2); } catch { /* closed */ } }
+}
+class Rotated extends Error {}
 
 /**
  * Bring the index up to date. Archives are immutable: indexed once by name+size. The live file is read from its
@@ -194,48 +207,61 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
     const tx = (fn) => { db.exec('BEGIN'); try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } };
-    const names = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f)).sort();
-    for (const name of names) {
-      const full = path.join(clerkDir, name);
-      const size = fs.statSync(full).size;
-      const seen = getSrc.get(name);
-      if (seen && seen.size === size) continue;
-      let buf = fs.readFileSync(full);
-      if (name.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
-      tx(() => {
-        delSrc(name); st.ep = 0; st.cur = new Map();
-        stats.added += addLines(st, name, buf.toString('utf8').split('\n'));
-        setSrc.run(name, size, size, st.ep, null);
-      });
-      stats.sources++;
-    }
-    // A source whose archive file is gone (pruned) leaves the index too.
-    for (const row of db.prepare("SELECT name FROM sources WHERE name <> 'observations.jsonl'").all()) {
-      if (!names.includes(row.name)) tx(() => { delSrc(row.name); db.prepare('DELETE FROM sources WHERE name = ?').run(row.name); });
-    }
-    const live = path.join(clerkDir, 'observations.jsonl');
-    if (fs.existsSync(live)) {
-      const size = fs.statSync(live).size;
-      const seen = getSrc.get('observations.jsonl');
-      let from = seen ? seen.offset : 0;
-      st.ep = seen && seen.ep ? seen.ep : 0; st.cur = new Map();
-      tx(() => {
-        const same = seen && size >= seen.offset && (!seen.offset || (seen.head && idOf(live, seen.offset) === seen.head));
-        if (seen && !same) { delSrc('observations.jsonl'); from = 0; st.ep = 0; }
-        if (size > from) {
-          const fd = fs.openSync(live, 'r');
-          const buf = Buffer.alloc(size - from);
-          fs.readSync(fd, buf, 0, buf.length, from);
-          fs.closeSync(fd);
-          const end = buf.lastIndexOf(0x0a);
-          if (end >= 0) {
-            stats.added += addLines(st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
-            from += end + 1;
-          }
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const names = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f)).sort();
+        for (const name of names) {
+          const full = path.join(clerkDir, name);
+          const size = fs.statSync(full).size;
+          const seen = getSrc.get(name);
+          if (seen && seen.size === size) continue;
+          let buf = fs.readFileSync(full);
+          if (name.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
+          tx(() => {
+            delSrc(name); st.ep = 0; st.cur = new Map();
+            stats.added += addLines(st, name, buf.toString('utf8').split('\n'));
+            setSrc.run(name, size, size, st.ep, null);
+          });
+          stats.sources++;
         }
-        setSrc.run('observations.jsonl', size, from, st.ep, from ? idOf(live, from) : null);
-      });
-      stats.sources++;
+        // A source whose archive file is gone (pruned) leaves the index too.
+        for (const row of db.prepare("SELECT name FROM sources WHERE name <> 'observations.jsonl'").all()) {
+          if (!names.includes(row.name)) tx(() => { delSrc(row.name); db.prepare('DELETE FROM sources WHERE name = ?').run(row.name); });
+        }
+        const live = path.join(clerkDir, 'observations.jsonl');
+        if (fs.existsSync(live)) {
+          // ONE open file for size, identity, data and the stored fingerprint; before the commit the path must still be
+          // that file, else the transaction is rolled back and the whole build retried from a fresh listing.
+          const fd = fs.openSync(live, 'r');
+          try {
+            const size = fs.fstatSync(fd).size;
+            const seen = getSrc.get('observations.jsonl');
+            let from = seen ? seen.offset : 0;
+            st.ep = seen && seen.ep ? seen.ep : 0; st.cur = new Map();
+            tx(() => {
+              const same = seen && size >= seen.offset && (!seen.offset || (seen.head && idOfFd(fd, seen.offset) === seen.head));
+              if (seen && !same) { delSrc('observations.jsonl'); from = 0; st.ep = 0; }
+              if (size > from) {
+                const buf = Buffer.alloc(size - from);
+                fs.readSync(fd, buf, 0, buf.length, from);
+                const end = buf.lastIndexOf(0x0a);
+                if (end >= 0) {
+                  stats.added += addLines(st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
+                  from += end + 1;
+                }
+              }
+              const id = from ? idOfFd(fd, from) : null;
+                  if (!stillSame(live, fd, from, id)) throw new Rotated('the live log changed during the build');
+              setSrc.run('observations.jsonl', size, from, st.ep, id);
+            });
+          } finally { fs.closeSync(fd); }
+          stats.sources++;
+        }
+        break;
+      } catch (e) {
+        if (!(e instanceof Rotated) || attempt >= 5) throw e;
+        stats.added = 0; stats.sources = 0;                  // the rolled-back rows are counted again
+      }
     }
     stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
     fs.writeFileSync(path.join(clerkDir, STAMP_FILE), new Date().toISOString());

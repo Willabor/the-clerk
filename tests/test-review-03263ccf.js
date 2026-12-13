@@ -24,7 +24,7 @@ const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
 const NO_SKILLS = path.join(os.tmpdir(), 'clerk-rev-no-skills');
 const env0 = (extra = {}) => {
   const e = { ...process.env, CLERK_SKILL_DIRS: NO_SKILLS };
-  for (const k of ['CLERK_OFF', 'CLERK_RECALL', 'CLERK_TEST_CRASH', 'CLERK_RECALL_BUDGET_MS']) delete e[k];
+  for (const k of ['CLERK_OFF', 'CLERK_RECALL', 'CLERK_TEST_CRASH', 'CLERK_TEST_FAIL', 'CLERK_RECALL_BUDGET_MS']) delete e[k];
   return { ...e, ...extra };
 };
 // The index API lives in recall-index.js since the fix; 03263ccf had it in recall.js. Loading whichever exists makes
@@ -78,7 +78,8 @@ test('A1 hook timeouts are in seconds and old millisecond Clerk entries are repa
   const h = require(path.join(S, 'hooks.js'));
   assert.deepStrictEqual(Object.values(h.TIMEOUT_S).every((s) => s >= 1 && s <= 60), true);
   const home = tmp('clerk-rev-home-'); const f = path.join(home, 'settings.json');
-  fs.writeFileSync(f, JSON.stringify({ hooks: { UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: 'node /u/.claude/clerk/scripts/user-prompt.js', timeout: 5000 }] }] } }));
+  const legacy = `node ${home.replace(/\\/g, '/')}/scripts/user-prompt.js`;   // a v1.2 entry of THIS home
+  fs.writeFileSync(f, JSON.stringify({ hooks: { UserPromptSubmit: [{ matcher: '', hooks: [{ type: 'command', command: legacy, timeout: 5000 }] }] } }));
   h.ensureHooks(f, home);
   const ups = JSON.parse(fs.readFileSync(f, 'utf8')).hooks.UserPromptSubmit;
   assert.strictEqual(ups.length, 1); assert.strictEqual(ups[0].hooks[0].timeout, 5);
@@ -188,7 +189,7 @@ module.exports = { queue, test, tmp, env0, S, ROOT, HAS_SQLITE, http, crypto, sp
 if (require.main === module) {
   require('./test-review-b.js');   // B1, B2 (same queue)
   (async () => {
-    for (const [name, fn, needs] of queue) {
+    for (const [name, fn, needs] of queue.filter(([n]) => !process.env.CLERK_ONLY || new RegExp(process.env.CLERK_ONLY).test(n))) {
       if (needs && !HAS_SQLITE) { skipped++; console.log('  skip ' + name); continue; }
       try { await fn(); passed++; console.log('  ok   ' + name); } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e.stack || e).split('\n').slice(0, 3).join('\n       ')); }
     }

@@ -66,6 +66,9 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
   const db = ix.openReader(clerkDir);
   if (!db) return [];
   try {
+    // ONE read transaction: the hits and their episodes come from the same snapshot. Between two statements a build
+    // can replace the live file's episodes, and episode ids repeat across generations (Uran R1b).
+    db.exec('BEGIN');
     const getEp = db.prepare('SELECT ask, told, told_ts FROM episodes WHERE ep = ?');
     // Skills are searched apart: a whole SKILL.md is long, so the ranking puts it below short log records and it
     // would never reach the top 200 of 100,000+ log rows.
@@ -104,7 +107,7 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
     // Up to 3 skills first (the agent already has a procedure for this), then the past work.
     const sk = out.filter((h) => h.tool === 'SKILL').sort((a, b) => b.head - a.head || b.matched.length - a.matched.length).slice(0, 3);
     return sk.concat(out.filter((h) => h.tool !== 'SKILL').slice(0, limit));
-  } catch { return []; } finally { try { db.close(); } catch { /* closed */ } }
+  } catch { return []; } finally { try { db.exec('COMMIT'); } catch { /* none */ } try { db.close(); } catch { /* closed */ } }
 }
 
 /** Readable form of a hit: a message's own text instead of its JSON call, long paths cut to their last parts. */

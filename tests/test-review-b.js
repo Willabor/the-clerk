@@ -55,7 +55,7 @@ function oneClerkHandlerEach(h) {
   const s = JSON.parse(fs.readFileSync(h.settings, 'utf8'));
   assert.strictEqual(s.otherSetting, true, 'the user\'s own settings were lost');
   for (const ev of Object.keys(EVENTS)) {
-    const n = (s.hooks[ev] || []).flatMap((g) => g.hooks).filter((x) => /clerk[\\/](scripts[\\/]|run\.js)/.test(x.command)).length;
+    const n = (s.hooks[ev] || []).flatMap((g) => g.hooks).filter((x) => /(^|[\s"\/\\])clerk[\\/](scripts[\\/]|run\.js)/.test(x.command)).length;
     assert.strictEqual(n, 1, `${ev}: ${n} Clerk handlers`);
   }
 }
@@ -188,7 +188,7 @@ test('B1 an update stopped right after the switch: the next DAILY check register
     const st = path.join(h.clerk, 'update-state.json'); if (!fs.existsSync(st)) fs.writeFileSync(st, '{}');
     fs.writeFileSync(st, JSON.stringify({ ...JSON.parse(fs.readFileSync(st, 'utf8')), lastCheck: new Date().toISOString() }));
     const daily = await checkWith(h, ['--check']);   // checked today already: due only because the hooks are behind
-    assert.strictEqual(daily.result, 'up-to-date', JSON.stringify(daily));
+    assert.strictEqual(daily.result, 'hooks-repaired', JSON.stringify(daily));
     assert.ok(events(h).includes('Notification'), 'the new event is still not registered');
     oneClerkHandlerEach(h);
   } finally { s.close(); }
@@ -221,3 +221,6 @@ test('B2 after the active folder is lost, the next update keeps the version that
     assert.ok(fs.existsSync(path.join(h.clerk, 'versions', '1.3.0', '.complete')), 'the working fallback was pruned');
   } finally { s.close(); }
 });
+
+module.exports = { v12Home, childEnv, install, startSession, oneClerkHandlerEach, bundle, server, pub, check, checkWith, sixth, pubHex, events, EVENTS };
+require('./test-review-c.js');   // the second round on e483696f (same queue)

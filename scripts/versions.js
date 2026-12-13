@@ -23,7 +23,11 @@ const { spawnSync } = require('child_process');
 
 const VER = /^\d+\.\d+\.\d+$/;
 
-function crashPoint(point) { if (process.env.CLERK_TEST_CRASH === point) process.exit(9); }
+function crashPoint(point) {
+  if (process.env.CLERK_TEST_CRASH === point) process.exit(9);
+  // CLERK_TEST_FAIL=<point>: a storage error (EIO) there instead, for the retry tests.
+  if (process.env.CLERK_TEST_FAIL === point) throw Object.assign(new Error('EIO: test storage error at ' + point), { code: 'EIO' });
+}
 
 /** Rename with retries: on Windows a just-written folder (antivirus, indexer) can refuse for a moment. */
 function renameRetry(from, to) {
@@ -73,7 +77,7 @@ function stageVersion(home, version, files) {
   fs.mkdirSync(stage);
   for (const [name, buf] of Object.entries(files)) fs.writeFileSync(path.join(stage, name), buf);
   const env = { ...process.env, CLERK_OFF: '' };
-  delete env.CLERK_TEST_CRASH;
+  delete env.CLERK_TEST_CRASH; delete env.CLERK_TEST_FAIL;
   const t = spawnSync(process.execPath, [path.join(stage, 'selftest.js')], { encoding: 'utf8', timeout: 60000, env });
   if (t.status !== 0) {
     fs.rmSync(stage, { recursive: true, force: true });
@@ -100,7 +104,7 @@ function placeLauncher(home, fromDir) {
 /** A NEW process starts <version> through ITS OWN launcher (against the real home) and runs its self-test. */
 function probe(home, version) {
   const env = { ...process.env, CLERK_RUN_VERSION: version, CLERK_RUN_HOME: home, CLERK_OFF: '' };
-  delete env.CLERK_TEST_CRASH;
+  delete env.CLERK_TEST_CRASH; delete env.CLERK_TEST_FAIL;
   const r = spawnSync(process.execPath, [path.join(home, 'versions', version, 'run.js'), 'selftest.js'], { encoding: 'utf8', timeout: 60000, env });
   const ok = r.status === 0 && /selftest ok/.test(r.stdout || '');
   if (ok) crashPoint('probed');
@@ -134,6 +138,7 @@ function registerHooks(home, settings) {
 
 /** True when the hooks were registered for the version that runs now, in this settings file. */
 function hooksCurrent(home, settings) {
+  if (!fs.existsSync(path.join(home, 'run.js'))) return true;   // no launcher yet: only an install can register
   try {
     const m = JSON.parse(fs.readFileSync(path.join(home, 'hooks-registered.json'), 'utf8'));
     return m.version === runningVersion(home) && m.settings === settings;

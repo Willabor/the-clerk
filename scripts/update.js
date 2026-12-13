@@ -4,9 +4,10 @@
  *
  * Runs in the background from the session-start hook, at most once a day. It asks the release server which version
  * the configured channel ("stable" or "test") points at; when that differs from the installed one it downloads the
- * version's bundle, checks the Ed25519 signature against the PINNED public key, checks every file's sha256, writes
- * the files to a side folder, runs that copy's self-test, and only then swaps the folder in. The old folder is kept
- * as scripts.prev. Any failure on the way leaves the running version untouched.
+ * version's bundle, checks the Ed25519 signature against the PINNED public key, checks every file's sha256, and
+ * installs it through versions.js: a new folder versions/<v>, self-tested, probed through its own launcher, then made
+ * active with the copy that ran before kept as `previous`. No running folder is moved. Any failure before the
+ * switch leaves the running version untouched; hooks are re-registered whenever they do not match what runs.
  *
  * Trust: the bundle is signed (a server, a proxy or a disk that changes it is refused). The channel pointer is NOT
  * signed — on purpose, like the device agent's release switch: whoever runs the server chooses WHICH signed version
@@ -42,11 +43,18 @@ function saveState(s) {
 }
 
 /** True when a check is due (config present, last check older than a day). Cheap: two small file reads. */
+/** The hooks are not registered for the version that runs (a stop after `activate`, a fallback, a failed write). */
+function hooksBehind() {
+  const st = readJson(p('update-state.json')) || {};
+  return st.hooks === 'pending' || !V.hooksCurrent(HOME, SETTINGS);
+}
+function timeDue() {
+  const st = readJson(p('update-state.json')) || {};
+  return !st.lastCheck || Date.now() - Date.parse(st.lastCheck) > DAY_MS;
+}
 function due() {
   if (!fs.existsSync(p('update.json'))) return false;
-  const st = readJson(p('update-state.json')) || {};
-  if (st.hooks === 'pending' || !V.hooksCurrent(HOME, SETTINGS)) return true;   // hooks not registered for what runs
-  return !st.lastCheck || Date.now() - Date.parse(st.lastCheck) > DAY_MS;
+  return timeDue() || hooksBehind();
 }
 
 function get(url) {
@@ -114,9 +122,17 @@ async function check({ force = false } = {}) {
   if (!cfg) return { result: 'no-config' };
   if (!force && !due()) return { result: 'not-due' };
   if (!lock()) return { result: 'locked' };
+  if (!force && !timeDue()) {
+    // Checked today already: only the local repair, no network.
+    try { const h = registerHooks(); return { result: h.hooks === 'ok' ? 'hooks-repaired' : 'hooks-pending', ...h }; }
+    finally { try { fs.unlinkSync(p('update.lock')); } catch { /* gone */ } }
+  }
   const now = new Date().toISOString();
   try {
     const base = String(cfg.url || '').replace(/\/+$/, '');
+    // Local repair first: hooks not registered for the version that runs (a stop after `activate`, a fallback) are
+    // registered now, before and whatever the network does (Uran R2: release server offline).
+    if (!V.hooksCurrent(HOME, SETTINGS)) registerHooks();
     const channel = /^[a-z]+$/.test(cfg.channel || '') ? cfg.channel : 'stable';
     const ptr = JSON.parse((await get(`${base}/download/clerk-${channel}.json`)).toString('utf8'));
     if (!/^\d+\.\d+\.\d+$/.test(ptr.version || '') || !/^clerk-\d+\.\d+\.\d+\.json$/.test(ptr.bundle || '')) throw new Error('bad channel pointer');
@@ -138,7 +154,11 @@ async function check({ force = false } = {}) {
     const sig = (await get(`${base}/download/${ptr.bundle}.sig`)).toString('utf8');
     const b = verifyBundle(bytes, sig, cfg.pubkey, ptr.version);
     let h;
-    try { h = install(b.files, b.version); } catch (e) { saveState({ failedVersion: b.version }); throw e; }
+    try { h = install(b.files, b.version); } catch (e) {
+      // Only a version that FAILED ITS OWN checks is held back; a local storage error is retried next time.
+      if (/^(self-test failed|probe failed)/.test(String(e.message))) saveState({ failedVersion: b.version });
+      throw e;
+    }
     if (h.hooks === 'ok') saveState({ hooks: 'ok', hooksError: null, failedVersion: null });
     else saveState({ hooks: 'pending', hooksError: h.error, failedVersion: null });
     // The scripts are in, but a version whose hooks did not register is not finished: say so, and retry later.

@@ -18,8 +18,12 @@ const TIMEOUT_S = { SessionStart: 15, UserPromptSubmit: 5, PostToolUse: 5, Stop:
 const FILE = { SessionStart: 'session-start.js', UserPromptSubmit: 'user-prompt.js', PostToolUse: 'capture.js',
   Stop: 'session-end.js', SessionEnd: 'session-close.js' };
 
-/** Hook commands go through the stable launcher in the clerk HOME (run.js), never into a version folder. */
-function hookCommand(home, event) { return `node ${home.replace(/\\/g, '/')}/run.js ${FILE[event]}`; }
+/**
+ * Hook commands go through the stable launcher in the clerk HOME (run.js), never into a version folder. The path is
+ * quoted: a home with a space in it must still run (Uran R4 'space').
+ */
+const norm = (p) => { const x = String(p || '').replace(/\\/g, '/').replace(/\/+$/, ''); return process.platform === 'win32' ? x.toLowerCase() : x; };
+function hookCommand(home, event) { return `node "${home.replace(/\\/g, '/')}/run.js" ${FILE[event]}`; }
 function hooksConfig(home) {
   const out = {};
   for (const ev of Object.keys(FILE)) {
@@ -29,61 +33,71 @@ function hooksConfig(home) {
 }
 
 /**
- * Per EVENT exactly one Clerk handler, running through the launcher with the timeout in seconds. A Clerk handler is
- * one whose command runs a script from a clerk home ('clerk/scripts/', 'clerk/run.js', or this home): the first is
- * rewritten to the launcher form (that is the migration from v1.2 paths), any further one is removed. Other hooks
- * are never touched. Returns the events changed; null when the settings file does not parse (it is left alone, a
- * rewrite would drop the user's own settings). The file is replaced by an atomic rename.
+ * True when a hook command belongs to THIS install: `node <home>/run.js <script>` (v1.3) or
+ * `node <home>/scripts/<script>.js` (v1.2), quoted or not, either slash. Any other command - another tool's own
+ * run.js included - is not ours and is never touched (Uran R4 'neighbor').
  */
-function ensureHooks(settingsFile, home) {
+function owned(cmd, home) {
+  const c = String(cmd || '').replace(/\\/g, '/').replace(/"/g, '').trim();
+  const m = /^node\s+(.+?)\/(?:run\.js\s+[a-z0-9-]+\.js|scripts\/[a-z0-9-]+\.js)(?:\s.*)?$/i.exec(c);
+  return !!m && norm(m[1]) === norm(home);
+}
+
+function readSettings(settingsFile) {
   let settings = {};
   if (fs.existsSync(settingsFile)) {
     try { settings = JSON.parse(fs.readFileSync(settingsFile, 'utf-8')); } catch { return null; }
   }
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
-  settings.hooks = settings.hooks || {};
-  const mine = home.replace(/\\/g, '/') + '/';
-  const isClerk = (cmd) => { const c = String(cmd || '').replace(/\\/g, '/'); return /clerk\/(scripts\/|run\.js)/.test(c) || c.includes(mine); };
+  return settings;
+}
+function writeSettings(settingsFile, settings) {
+  fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+  const tmp = settingsFile + '.clerk-tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
+  fs.renameSync(tmp, settingsFile);
+}
+
+/**
+ * Reconcile the hooks this install OWNS with `want` ({event: handler} or {} to remove all): across EVERY event,
+ * owned handlers are taken out (groups emptied by that go too; other hooks and their matchers stay as they were),
+ * then each wanted event gets one Clerk group with the empty matcher. So a rollback drops an event the newer
+ * version added, a duplicate goes, and a v1.2 entry becomes the launcher form. Returns the events changed, or null
+ * when the settings file does not parse (left alone: a rewrite would drop the user's own settings).
+ */
+function reconcile(settingsFile, home, want) {
+  const settings = readSettings(settingsFile);
+  if (!settings) return null;
+  const hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {};
   const changed = [];
-  for (const [event, handlers] of Object.entries(hooksConfig(home))) {
-    const want = handlers[0].hooks[0];
-    const list = settings.hooks[event] || (settings.hooks[event] = []);
-    let found = false, dirty = false;
-    for (const g of list) {
-      if (!g || !Array.isArray(g.hooks)) continue;
-      g.hooks = g.hooks.filter((h) => {
-        if (!h || !isClerk(h.command)) return true;
-        if (found) { dirty = true; return false; }                     // a second Clerk handler: drop it
-        found = true;
-        if (h.command !== want.command || h.timeout !== want.timeout) { h.command = want.command; h.timeout = want.timeout; dirty = true; }
-        return true;
-      });
-    }
-    const kept = list.filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
-    if (kept.length !== list.length) { settings.hooks[event] = kept; dirty = true; }
-    if (!found) { settings.hooks[event].push(...handlers); dirty = true; }
-    if (dirty) changed.push(event);
-  }
-  // Events this version does not use: remove the Clerk handler a newer version added (a rollback 6 -> 5 events).
-  const cfg = hooksConfig(home);
-  for (const event of Object.keys(settings.hooks)) {
-    if (cfg[event] || !Array.isArray(settings.hooks[event])) continue;
-    const list = settings.hooks[event];
-    let dirty = false;
-    for (const g of list) if (g && Array.isArray(g.hooks)) { const n = g.hooks.length; g.hooks = g.hooks.filter((h) => !(h && isClerk(h.command))); if (g.hooks.length !== n) dirty = true; }
-    if (!dirty) continue;
-    const kept = list.filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
-    if (kept.length) settings.hooks[event] = kept; else delete settings.hooks[event];
-    changed.push(event);
+  for (const event of new Set([...Object.keys(hooks), ...Object.keys(want)])) {
+    const before = JSON.stringify(hooks[event]);
+    let list = Array.isArray(hooks[event]) ? hooks[event] : [];
+    list = list.flatMap((g) => {
+      if (!g || !Array.isArray(g.hooks)) return [g];
+      const kept = g.hooks.filter((h) => !(h && owned(h.command, home)));
+      if (kept.length === g.hooks.length) return [g];
+      return kept.length ? [{ ...g, hooks: kept }] : [];
+    });
+    if (want[event]) list.push({ matcher: '', hooks: [want[event]] });
+    if (list.length) hooks[event] = list; else delete hooks[event];
+    if (JSON.stringify(hooks[event]) !== before) changed.push(event);
   }
   if (changed.length) {
-    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
-    const tmp = settingsFile + '.clerk-tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
-    fs.renameSync(tmp, settingsFile);
+    if (Object.keys(hooks).length) settings.hooks = hooks; else delete settings.hooks;
+    writeSettings(settingsFile, settings);
   }
   return changed;
 }
+
+/** Exactly one Clerk handler per event this version uses; none elsewhere. */
+function ensureHooks(settingsFile, home) {
+  const want = {};
+  for (const [ev, groups] of Object.entries(hooksConfig(home))) want[ev] = groups[0].hooks[0];
+  return reconcile(settingsFile, home, want);
+}
+/** Remove every hook this install owns (uninstall). */
+function removeHooks(settingsFile, home) { return reconcile(settingsFile, home, {}); }
 
 /**
  * CLI, for update.js: `node hooks.js --ensure <settings.json> <clerkHome>`. The updater runs THIS in a new process
@@ -100,4 +114,4 @@ if (require.main === module) {
   } catch (e) { console.error(String(e.message || e)); process.exit(2); }
 }
 
-module.exports = { SCRIPTS, TIMEOUT_S, hookCommand, hooksConfig, ensureHooks };
+module.exports = { SCRIPTS, TIMEOUT_S, hookCommand, hooksConfig, owned, ensureHooks, removeHooks };

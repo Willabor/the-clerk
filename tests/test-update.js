@@ -98,7 +98,7 @@ test('a signed newer version is installed; the old one is kept; hooks registered
     assert.strictEqual(fs.readFileSync(path.join(t.home, 'scripts', 'VERSION'), 'utf8').trim(), '1.3.0');
     assert.strictEqual(t.state().result, 'updated');
     const hooksOf = () => JSON.parse(fs.readFileSync(t.settings, 'utf8')).hooks;
-    assert.match(JSON.stringify(hooksOf().UserPromptSubmit), /run\.js user-prompt\.js/);
+    assert.match(JSON.stringify(hooksOf().UserPromptSubmit), /run\.js\\*"? user-prompt\.js/);
     assert.strictEqual(hooksOf().UserPromptSubmit[0].hooks[0].timeout, 5, 'timeout in seconds');
     const again = await t.run();
     assert.strictEqual(t.state().result, 'up-to-date', again.out);
