@@ -74,6 +74,12 @@ const PATTERNS = [
     kind: 'assigned-secret',
     re: /\b([A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH)[A-Za-z0-9_]*)\s*[=:]\s*["']?([^\s"'`,;)]{6,})/gi,
   },
+  // Prose: "password: X", "the passcode is X". assigned-secret needs a word BEFORE "password" (DB_PASSWORD=), so a
+  // plain "username: gamal password: …" in a chat message went through (seen in a recall hint, 2026-12-13).
+  {
+    kind: 'prose-password', keepPrefix: true,
+    re: /\b((?:password|passwd|passcode|pwd)\s*(?:is\s*)?[:=]\s*["']?)([^\s"'`,;)\[<{$][^\s"'`,;)]{5,})/gi,
+  },
   // url/query params: ?key=… &token=… &access_token=…
   {
     kind: 'url-param-secret',

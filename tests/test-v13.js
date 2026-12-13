@@ -352,7 +352,8 @@ test('dates: parseDay reads the usual ways to name a day, and nothing else', () 
   const now = new Date('2026-12-13T18:00:00Z');
   const want = { 'What did we work on on July 18 of 2026?': '2026-07-18', 'july 1': '2026-07-01', '2026-07-01': '2026-07-01',
     '1st of July 2026': '2026-07-01', 'Sep 3, 2026': '2026-09-03', 'on dec 25': '2025-12-25', 'Feb 30 2026': '',
-    'may I ask something': '', 'version 2026-13-01': '', 'fix the printer': '' };
+    'may I ask something': '', 'version 2026-13-01': '', 'fix the printer': '',
+    'Bundle: ~/jenny-handoff/jenny-clean-2026-12-13.bundle': '', 'see backup-2026-07-18': '', 'what about 2026-07-18?': '2026-07-18' };
   for (const [t, d] of Object.entries(want)) assert.strictEqual(parseDay(t, now), d, t);
 });
 test('dates: a message naming a day lists that day\'s requests with their outcome (not a word search)', () => {

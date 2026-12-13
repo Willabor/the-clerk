@@ -22,7 +22,8 @@ function valid(y, m, d) {
  */
 function parseDay(text, now = new Date()) {
   const s = String(text || '').toLowerCase();
-  let m = /\b(20\d\d)-(\d\d)-(\d\d)\b/.exec(s);
+  // A date inside a file name or path (jenny-clean-2026-12-13.bundle) is not a question about that day.
+  let m = /(?<![\w./-])(20\d\d)-(\d\d)-(\d\d)(?![\w./-])/.exec(s);
   if (m && valid(+m[1], +m[2], +m[3])) return `${m[1]}-${m[2]}-${m[3]}`;
   const mon = '(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?';
   const yr = '(?:,?\\s*(?:of\\s+)?(20\\d\\d))?';
