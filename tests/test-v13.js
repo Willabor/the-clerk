@@ -254,6 +254,60 @@ test('a changed skill file is re-indexed; a removed one leaves the index', () =>
   build(p, env);
   assert.strictEqual(indexRows(p, "SELECT 1 FROM hits WHERE text LIKE '%flamingo%'").length, 0, 'removed skill still indexed');
 });
+/** One project whose log has two turns: a request, the work, and the message that closed each turn. */
+function episodic() {
+  const p = tmpProject(); const d = dirOf(p); fs.mkdirSync(d, { recursive: true });
+  const at = (m) => '2026-07-01T10:' + String(m).padStart(2, '0') + ':00.000Z';
+  fs.writeFileSync(path.join(d, 'observations.jsonl'), [
+    rec({ ts: at(0), type: 'user_prompt', message: 'why does the badger printer jam' }),
+    rec({ ts: at(1), type: 'observation', tool: 'Bash', summary: 'cmd: badger printer status', response: 'paper jam sensor dirty' }),
+    rec({ ts: at(2), type: 'observation', tool: 'Bash', summary: 'cmd: badger printer clean sensor', response: 'ok' }),
+    rec({ ts: at(3), type: 'observation', tool: 'mcp__spike-chat__post_to_chat', summary: 'mcp spike-chat.post_to_chat: {"to":"W","text":"Fixed: cleaned the jam sensor, prints again"}' }),
+    rec({ ts: at(4), type: 'user_prompt', message: '<task-notification>wake</task-notification>' }),
+    rec({ ts: at(5), type: 'observation', tool: 'Bash', summary: 'cmd: badger printer reorder toner', response: 'ordered' }),
+  ].join('\n') + '\n');
+  return p;
+}
+test('episodes: a hit carries what was asked and what the agent finally said', () => {
+  const p = episodic(); build(p);
+  const hits = recallCli(p, ['badger', 'printer', 'sensor', '--json']).stdout.trim().split('\n').map((l) => JSON.parse(l));
+  // Episode 1 has four matching records (prompt, two commands, the message); it must give ONE hit. Episode 2 (toner) is another.
+  const eps = hits.map((h) => h.ep);
+  assert.strictEqual(new Set(eps).size, eps.length, 'two hits from one episode: ' + eps.join(','));
+  const first = hits.find((h) => h.ask);
+  assert.ok(first, 'no hit carries the request');
+  assert.strictEqual(first.ask, 'why does the badger printer jam');
+  assert.strictEqual(first.told, 'Fixed: cleaned the jam sensor, prints again');
+  const txt = recallCli(p, ['badger', 'printer', 'sensor']).stdout;
+  assert.match(txt, /asked: "why does the badger printer jam" -> outcome told: "Fixed: cleaned the jam sensor/);
+});
+test('episodes: a wake starts a new episode (no outcome borrowed from the turn before)', () => {
+  const p = episodic(); build(p);
+  const hits = recallCli(p, ['badger', 'printer', 'toner', '--json']).stdout.trim().split('\n').map((l) => JSON.parse(l));
+  const toner = hits.find((h) => /toner/.test(h.text));
+  assert.ok(toner, 'toner hit missing');
+  assert.strictEqual(toner.told, ''); assert.strictEqual(toner.ask, '');
+});
+test('episodes: rotation drops the live file\'s episodes with its rows (no stale story)', () => {
+  const p = episodic(); build(p);
+  const live = path.join(dirOf(p), 'observations.jsonl');
+  fs.writeFileSync(path.join(dirOf(p), 'observations_archive_20260702.jsonl.gz'), zlib.gzipSync(fs.readFileSync(live)));
+  fs.writeFileSync(live, '');
+  build(p);
+  assert.strictEqual(indexRows(p, "SELECT 1 FROM episodes WHERE ep LIKE 'observations.jsonl#%'").length, 0);
+  assert.strictEqual(indexRows(p, "SELECT 1 FROM episodes WHERE told LIKE 'Fixed:%'").length, 1);
+});
+test('an index from an older schema is rebuilt, not misread', () => {
+  const p = episodic();
+  const { DatabaseSync } = require('node:sqlite');
+  fs.mkdirSync(dirOf(p), { recursive: true });
+  const db = new DatabaseSync(path.join(dirOf(p), 'recall.db'));
+  db.exec("CREATE VIRTUAL TABLE hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED, src UNINDEXED); CREATE TABLE sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER); CREATE TABLE skill_files (path TEXT PRIMARY KEY, name TEXT, scope TEXT, description TEXT, mtime INTEGER); INSERT INTO sources VALUES ('observations.jsonl', 999999, 999999);");
+  db.close();
+  assert.deepStrictEqual(JSON.parse(hook(p, 'badger printer sensor').stdout), { continue: true, suppressOutput: true }, 'old index must be ignored by the hook');
+  build(p);
+  assert.match(recallCli(p, ['badger', 'printer', 'sensor']).stdout, /outcome told/);
+});
 test('CLERK_RECALL=0 turns the hook context off', () => {
   const p = seeded(); build(p);
   const r = node([path.join(S, 'user-prompt.js')], { input: JSON.stringify({ session_id: 's', cwd: p, prompt: 'GM2 quickbooks hosts' }),

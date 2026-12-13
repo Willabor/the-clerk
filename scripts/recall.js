@@ -32,6 +32,8 @@ const LOCK_FILE = 'recall.lock';
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const TEXT_MAX = 1500;          // chars of one record kept in the index
 const SHOW_MAX = 300;           // chars of one hit shown to the agent
+const SCHEMA = 2;
+const EP_TEXT = 300;    // chars kept of an episode's request and conclusion
 const ARCHIVE_RE = /^observations_archive_.*\.jsonl(\.gz)?$/;
 
 const STOP = new Set(('the and for are but not you all any can had her was one our out has him his how its may new now ' +
@@ -58,11 +60,22 @@ function open(clerkDir, { create = false } = {}) {
   if (!sq) return null;
   const file = path.join(clerkDir, INDEX_FILE);
   if (!create && !fs.existsSync(file)) return null;
-  const db = new sq.DatabaseSync(file);
+  let db = new sq.DatabaseSync(file);
+  // Schema 2 added episodes. An older index is thrown away and rebuilt (it is only a cache of the log).
+  const ver = db.prepare('PRAGMA user_version').get().user_version;
+  const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
+  if (!empty && ver < SCHEMA) {
+    db.close();
+    if (!create) return null;
+    fs.unlinkSync(file);
+    db = new sq.DatabaseSync(file);
+  }
   db.exec(`PRAGMA busy_timeout = 2000;
     CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
-      src UNINDEXED, tokenize = 'unicode61');
-    CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER);`);
+      src UNINDEXED, ep UNINDEXED, tokenize = 'unicode61');
+    CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER, ep INTEGER);
+    CREATE TABLE IF NOT EXISTS episodes (ep TEXT PRIMARY KEY, ask TEXT, ask_ts TEXT, told TEXT, told_ts TEXT);
+    PRAGMA user_version = ${SCHEMA};`);
   if (create && process.platform !== 'win32') { try { fs.chmodSync(file, 0o600); } catch { /* best effort */ } }
   return db;
 }
@@ -82,14 +95,29 @@ function docOf(r) {
   return { text, ts: r.ts || '', session: r.session || '', tool: r.type === 'user_prompt' ? 'USER' : (r.tool || '?') };
 }
 
-function addLines(db, ins, src, lines) {
+/**
+ * An EPISODE is one turn: everything from one user prompt (or wake) to the next. It gives a hit its story: what was
+ * asked, and what the agent finally told someone (the last chat message of the turn = the conclusion, and usually
+ * whether it worked). Episode ids are <source>#<n>; the live file's counter is kept in `sources`.
+ */
+const CHAT_TOOL = /post_to_chat|send_message|SendMessage|reply/;
+function addLines(db, st, src, lines) {
   let n = 0;
   for (const line of lines) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r.type === 'user_prompt') {
+      st.ep++;
+      const m = String(r.message || '');
+      if (!/^\s*<task-notification>/.test(m) && m.trim()) {
+        st.setAsk.run(src + '#' + st.ep, redact(m.slice(0, EP_TEXT * 2)).text.slice(0, EP_TEXT), r.ts || '');
+      }
+    }
     const d = docOf(r);
     if (!d) continue;
-    ins.run(d.text, d.ts, d.session, d.tool, src);
+    const ep = src + '#' + st.ep;
+    st.ins.run(d.text, d.ts, d.session, d.tool, src, ep);
+    if (CHAT_TOOL.test(d.tool)) st.setTold.run(ep, readable(d.text).slice(0, EP_TEXT), d.ts);
     n++;
   }
   return n;
@@ -120,10 +148,16 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
   try {
     if (rebuild) { try { fs.unlinkSync(path.join(clerkDir, INDEX_FILE)); } catch { /* none */ } }
     db = open(clerkDir, { create: true });
-    const getSrc = db.prepare('SELECT size, offset FROM sources WHERE name = ?');
-    const setSrc = db.prepare('INSERT OR REPLACE INTO sources (name, size, offset) VALUES (?, ?, ?)');
-    const delSrc = db.prepare('DELETE FROM hits WHERE src = ?');
-    const ins = db.prepare('INSERT INTO hits (text, ts, session, tool, src) VALUES (?, ?, ?, ?, ?)');
+    const getSrc = db.prepare('SELECT size, offset, ep FROM sources WHERE name = ?');
+    const setSrc = db.prepare('INSERT OR REPLACE INTO sources (name, size, offset, ep) VALUES (?, ?, ?, ?)');
+    const delHits = db.prepare('DELETE FROM hits WHERE src = ?');
+    const delEps = db.prepare('DELETE FROM episodes WHERE ep >= ? AND ep < ?');
+    // An episode id is <src>#<n>; '$' sorts right after '#', so [src#, src$) is exactly that source's episodes.
+    const delSrc = { run: (s) => { delHits.run(s); delEps.run(s + '#', s + '$'); } };
+    const st = { ep: 0,
+      ins: db.prepare('INSERT INTO hits (text, ts, session, tool, src, ep) VALUES (?, ?, ?, ?, ?, ?)'),
+      setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
+      setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
     const names = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f)).sort();
     for (const name of names) {
       const full = path.join(clerkDir, name);
@@ -135,8 +169,9 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       db.exec('BEGIN');
       try {
         delSrc.run(name);
-        stats.added += addLines(db, ins, name, buf.toString('utf8').split('\n'));
-        setSrc.run(name, size, size);
+        st.ep = 0;
+        stats.added += addLines(db, st, name, buf.toString('utf8').split('\n'));
+        setSrc.run(name, size, size, st.ep);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       stats.sources++;
@@ -150,9 +185,10 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       const size = fs.statSync(live).size;
       const seen = getSrc.get('observations.jsonl');
       let from = seen ? seen.offset : 0;
+      st.ep = seen && seen.ep ? seen.ep : 0;
       db.exec('BEGIN');
       try {
-        if (seen && size < seen.offset) { delSrc.run('observations.jsonl'); from = 0; }
+        if (seen && size < seen.offset) { delSrc.run('observations.jsonl'); from = 0; st.ep = 0; }
         if (size > from) {
           const fd = fs.openSync(live, 'r');
           const buf = Buffer.alloc(size - from);
@@ -160,11 +196,11 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
           fs.closeSync(fd);
           const end = buf.lastIndexOf(0x0a);
           if (end >= 0) {
-            stats.added += addLines(db, ins, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
+            stats.added += addLines(db, st, 'observations.jsonl', buf.subarray(0, end).toString('utf8').split('\n'));
             from += end + 1;
           }
         }
-        setSrc.run('observations.jsonl', size, from);
+        setSrc.run('observations.jsonl', size, from, st.ep);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       stats.sources++;
@@ -204,8 +240,14 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
   const db = open(clerkDir);
   if (!db) return [];
   try {
-    const rows = db.prepare(`SELECT text, ts, session, tool, bm25(hits) AS score FROM hits WHERE hits MATCH ?
-      ORDER BY score LIMIT 200`).all(ftsQuery(words));
+    const getEp = db.prepare('SELECT ask, told FROM episodes WHERE ep = ?');
+    // Skills are searched apart: a whole SKILL.md is long, so the ranking puts it below short log records and it
+    // would never reach the top 200 of 100,000+ log rows.
+    const q = ftsQuery(words);
+    const rows = db.prepare(`SELECT text, ts, session, tool, ep, bm25(hits) AS score FROM hits WHERE hits MATCH ? AND tool <> 'SKILL'
+      ORDER BY score LIMIT 200`).all(q)
+      .concat(db.prepare(`SELECT text, ts, session, tool, ep, bm25(hits) AS score FROM hits WHERE hits MATCH ? AND tool = 'SKILL'
+      ORDER BY score LIMIT 20`).all(q));
     const need = minMatch || Math.min(2, words.length);
     const seen = new Set();
     const out = [];
@@ -214,13 +256,26 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
       const low = r.text.toLowerCase();
       const matched = words.filter((w) => low.includes(w));
       if (matched.length < need) continue;
+      // A skill file is long and matches loose words anywhere in its body by chance. What it is FOR is its first line
+      // (name + description, the same text Claude Code uses to pick a skill): two key words must be there...
+      let head = 0;
+      if (r.tool === 'SKILL') {
+        const first = low.split('\n', 1)[0];
+        head = words.filter((w) => first.includes(w)).length;
+        // ...or EVERY key word is somewhere in it (a rare term that only the body names, e.g. a tool name).
+        if (head < Math.min(2, words.length) && matched.length < words.length) continue;
+      }
       const key = low.replace(/\s+/g, ' ').slice(0, 120);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ ts: r.ts, session: r.session, tool: r.tool, text: redact(r.text).text, matched, score: r.score });
+      if (seen.has(key) || (r.ep && seen.has(r.ep))) continue;   // one hit per episode: more different stories
+      seen.add(key); if (r.ep) seen.add(r.ep);
+      const e = r.ep ? getEp.get(r.ep) : null;
+      out.push({ ts: r.ts, session: r.session, tool: r.tool, text: redact(r.text).text, matched, score: r.score, ep: r.ep || '',
+        ask: e && e.ask ? redact(e.ask).text : '', told: e && e.told ? redact(e.told).text : '', head });
     }
     out.sort((a, b) => (b.matched.length + weight(b.tool)) - (a.matched.length + weight(a.tool)) || a.score - b.score);
-    return out.slice(0, limit);
+    // Up to 3 skills first (the agent already has a procedure for this), then the past work.
+    const sk = out.filter((h) => h.tool === 'SKILL').sort((a, b) => b.head - a.head || b.matched.length - a.matched.length).slice(0, 3);
+    return sk.concat(out.filter((h) => h.tool !== 'SKILL').slice(0, limit));
   } catch { return []; } finally { try { db.close(); } catch { /* closed */ } }
 }
 
@@ -228,7 +283,8 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
 function readable(text) {
   let t = String(text || '');
   const msg = /"text":"((?:[^"\\]|\\.)*)/.exec(t);
-  if (msg) { try { t = JSON.parse('"' + msg[1] + '"'); } catch { t = msg[1]; } }
+  // A cut-off record has no closing quote: keep the message, drop the start of the response glued after it.
+  if (msg) { try { t = JSON.parse('"' + msg[1] + '"'); } catch { t = msg[1].split(' | ')[0].replace(/\\n/g, ' '); } }
   t = t.replace(/^mcp [\w.-]+: /, '').replace(/^cmd: /, '$ ');
   t = t.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'|\\/]+){4,}/g, (m) => '…/' + m.split(/[\\/]/).filter(Boolean).slice(-2).join('/'));
   return t.replace(/\s+/g, ' ').trim();
@@ -245,7 +301,11 @@ function fmtHit(h, max = SHOW_MAX) {
   }
   const day = (h.ts || '').slice(0, 10) || '?';
   const t = readable(h.text);
-  return `- ${day} ${h.tool}: ${t.length > max ? t.slice(0, max) + '…' : t}`;
+  const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+  const story = [];
+  if (h.ask) story.push('asked: "' + cut(h.ask.replace(/\s+/g, ' ').trim(), 100) + '"');
+  if (h.told && h.told.slice(0, 60) !== t.slice(0, 60)) story.push('outcome told: "' + cut(h.told.replace(/\s+/g, ' ').trim(), 180) + '"');
+  return `- ${day} ${h.tool}: ${cut(t, max)}` + (story.length ? '\n    ' + story.join(' -> ') : '');
 }
 
 /** Slow path without node:sqlite: stream every file, keep the best by matched-word count. */
