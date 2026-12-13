@@ -50,9 +50,13 @@ function readActive(home) {
 }
 
 /** The version the hooks run now: active.json, else the pre-launcher scripts/VERSION. */
+const complete = (home, v) => !!v && fs.existsSync(path.join(home, 'versions', v, '.complete'));
+
+/** The version the launcher really runs: the same order as run.js (active, previous, then scripts/). */
 function runningVersion(home) {
   const a = readActive(home);
-  if (a.active && fs.existsSync(path.join(home, 'versions', a.active, '.complete'))) return a.active;
+  if (complete(home, a.active)) return a.active;
+  if (complete(home, a.previous)) return a.previous;
   try { return fs.readFileSync(path.join(home, 'scripts', 'VERSION'), 'utf8').trim(); } catch { return ''; }
 }
 
@@ -105,8 +109,10 @@ function probe(home, version) {
 
 /** Make <version> active; the one it replaces becomes `previous` (the launcher's fallback). */
 function activate(home, version) {
+  // `previous` must be a copy that WORKS: the one the launcher runs now (a lost active folder is not a fallback).
   const cur = readActive(home);
-  const previous = cur.active && cur.active !== version ? cur.active : cur.previous;
+  const working = complete(home, cur.active) ? cur.active : (complete(home, cur.previous) ? cur.previous : null);
+  const previous = working && working !== version ? working : (complete(home, cur.previous) && cur.previous !== version ? cur.previous : null);
   writeAtomic(path.join(home, 'active.json'), JSON.stringify({ active: version, previous: previous || null, at: new Date().toISOString() }, null, 2));
   crashPoint('activated');
 }
@@ -116,9 +122,22 @@ function registerHooks(home, settings) {
   const r = spawnSync(process.execPath, [path.join(home, 'run.js'), 'hooks.js', '--ensure', settings, home], { encoding: 'utf8', timeout: 30000 });
   let changed = null;
   try { changed = JSON.parse(String(r.stdout || '').trim()).changed; } catch { /* not ok */ }
-  if (r.status === 0 && Array.isArray(changed)) return { hooks: 'ok', changed };
+  if (r.status === 0 && Array.isArray(changed)) {
+    // Durable binding: the hooks are registered FOR this version in this settings file. Any check that finds another
+    // running version (a stop after `activate`, a rollback, a fallback) registers again.
+    writeAtomic(path.join(home, 'hooks-registered.json'), JSON.stringify({ version: runningVersion(home), settings, at: new Date().toISOString() }));
+    return { hooks: 'ok', changed };
+  }
   const why = r.status === 3 ? 'settings file does not parse' : String(r.stderr || r.error || 'exit ' + r.status).trim().slice(0, 200);
   return { hooks: 'pending', error: why };
+}
+
+/** True when the hooks were registered for the version that runs now, in this settings file. */
+function hooksCurrent(home, settings) {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(home, 'hooks-registered.json'), 'utf8'));
+    return m.version === runningVersion(home) && m.settings === settings;
+  } catch { return false; }
 }
 
 /** Remove version folders that are neither active nor previous, and stage leftovers of other runs. */
@@ -146,4 +165,4 @@ function installVersion(home, version, files, settings) {
 }
 
 module.exports = { VER, crashPoint, renameRetry, writeAtomic, readActive, runningVersion, stageVersion, placeLauncher,
-  probe, activate, registerHooks, prune, installVersion };
+  probe, activate, registerHooks, hooksCurrent, prune, installVersion };

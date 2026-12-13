@@ -45,7 +45,7 @@ function saveState(s) {
 function due() {
   if (!fs.existsSync(p('update.json'))) return false;
   const st = readJson(p('update-state.json')) || {};
-  if (st.hooks === 'pending') return true;      // a hook registration to retry
+  if (st.hooks === 'pending' || !V.hooksCurrent(HOME, SETTINGS)) return true;   // hooks not registered for what runs
   return !st.lastCheck || Date.now() - Date.parse(st.lastCheck) > DAY_MS;
 }
 
@@ -129,7 +129,7 @@ async function check({ force = false } = {}) {
     }
     if (ptr.version === have) {
       const st = readJson(p('update-state.json')) || {};
-      const h = st.hooks === 'pending' ? registerHooks() : { hooks: st.hooks || 'ok' };
+      const h = st.hooks === 'pending' || !V.hooksCurrent(HOME, SETTINGS) ? registerHooks() : { hooks: 'ok' };
       const result = h.hooks === 'pending' ? 'hooks-pending' : 'up-to-date';
       saveState({ lastCheck: now, result, version: have, error: h.error || null });
       return { result, version: have, ...h };

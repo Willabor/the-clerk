@@ -1,0 +1,11 @@
+5f08fac9353212d65772e06bac5d748b334f2875  capture.js
+b9870c7689b10d39e95cfe4b9ddbf5fe5acb403e  common.js
+59ddfff7f59a5197771f882ffda221b9227e8f7a  harden.js
+e82fba0553b1f34d24d64567714df529d59abf1f  redact.js
+655acfd5c3a7753e862fe967fca51770dbce4180  rotate.js
+ecca6efcebcc7ccd491c8841b460a3ad22b44eb6  search.js
+6d3930781a5fd0489289b6538a72128afd6e1a64  secure.js
+b61d0f1abca96af1f6a87c20d2dc1d018ee3a0a6  session-close.js
+83ad3ac5870a0ecaa84e479308525ff424a9f4f4  session-end.js
+d0d5b4be679a06ddf5ab5a69a8e8dbf6bba5eae7  session-start.js
+e341e66fb28c96286aa4e7222651269d176c9bf8  user-prompt.js

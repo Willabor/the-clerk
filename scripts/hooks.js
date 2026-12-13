@@ -64,6 +64,18 @@ function ensureHooks(settingsFile, home) {
     if (!found) { settings.hooks[event].push(...handlers); dirty = true; }
     if (dirty) changed.push(event);
   }
+  // Events this version does not use: remove the Clerk handler a newer version added (a rollback 6 -> 5 events).
+  const cfg = hooksConfig(home);
+  for (const event of Object.keys(settings.hooks)) {
+    if (cfg[event] || !Array.isArray(settings.hooks[event])) continue;
+    const list = settings.hooks[event];
+    let dirty = false;
+    for (const g of list) if (g && Array.isArray(g.hooks)) { const n = g.hooks.length; g.hooks = g.hooks.filter((h) => !(h && isClerk(h.command))); if (g.hooks.length !== n) dirty = true; }
+    if (!dirty) continue;
+    const kept = list.filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
+    if (kept.length) settings.hooks[event] = kept; else delete settings.hooks[event];
+    changed.push(event);
+  }
   if (changed.length) {
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
     const tmp = settingsFile + '.clerk-tmp-' + process.pid;

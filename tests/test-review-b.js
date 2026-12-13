@@ -13,14 +13,22 @@ const BASE = '19c5b44900e66a56c53b90b7e7fbf8511d2942d4';   // v1.2, the version 
 const V12 = ['capture.js', 'common.js', 'harden.js', 'redact.js', 'rotate.js', 'search.js', 'secure.js', 'session-close.js', 'session-end.js', 'session-start.js', 'user-prompt.js'];
 const EVENTS = { SessionStart: 'session-start.js', UserPromptSubmit: 'user-prompt.js', PostToolUse: 'capture.js', Stop: 'session-end.js', SessionEnd: 'session-close.js' };
 
+/**
+ * The v1.2 files come from tests/fixtures/v1.2 (a depth-1 clone has no history to `git show`). Each is checked
+ * against its git blob id at the base commit (tests/fixtures/v1.2/BLOBS), line endings normalised to LF.
+ */
+const FIX = path.join(__dirname, 'fixtures', 'v1.2');
+const BLOBS = Object.fromEntries(fs.readFileSync(path.join(FIX, 'BLOBS'), 'utf8').trim().split(/\r?\n/).map((l) => l.trim().split(/\s+/).reverse()));
+function v12File(f) {
+  const b = Buffer.from(fs.readFileSync(path.join(FIX, f), 'utf8').replace(/\r\n/g, '\n'));
+  const id = crypto.createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${b.length}\0`), b])).digest('hex');
+  if (id !== BLOBS[f]) throw new Error(`fixture ${f} is not the v1.2 file (${id} != ${BLOBS[f]})`);
+  return b;
+}
 /** A home as v1.2 left it: scripts/ from the base commit, settings pointing at scripts/<file> (ms timeouts). */
 function v12Home() {
   const home = tmp('clerk-b2-'); const sdir = path.join(home, 'clerk', 'scripts'); fs.mkdirSync(sdir, { recursive: true });
-  for (const f of V12) {
-    const r = spawnSync('git', ['show', `${BASE}:scripts/${f}`], { cwd: process.env.CLERK_GIT_ROOT || ROOT, encoding: 'buffer' });
-    if (r.status !== 0) throw new Error('git show failed for ' + f);
-    fs.writeFileSync(path.join(sdir, f), r.stdout);
-  }
+  for (const f of V12) fs.writeFileSync(path.join(sdir, f), v12File(f));
   const hooks = {};
   for (const [ev, f] of Object.entries(EVENTS)) hooks[ev] = [{ matcher: '', hooks: [{ type: 'command', command: `node ${sdir.replace(/\\/g, '/')}/${f}`, timeout: 10000 }] }];
   const settings = path.join(home, 'settings.json');
@@ -157,5 +165,59 @@ test('B2 a version that failed its self-test is not tried again by itself (no lo
     fs.writeFileSync(path.join(h.clerk, 'update-state.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(h.clerk, 'update-state.json'), 'utf8')), lastCheck: '2000-01-01T00:00:00Z' }));
     const again = await new Promise((ok) => { const k = spawn(process.execPath, [path.join(h.clerk, 'run.js'), 'update.js', '--check'], { env: childEnv(h) }); let o = ''; k.stdout.on('data', (d) => { o += d; }); k.on('close', () => ok(JSON.parse(o.trim() || '{}'))); });
     assert.strictEqual(again.result, 'skipped-failed', JSON.stringify(again));
+  } finally { s.close(); }
+});
+
+// ---------- second round on e483696f (Uran): registration bound to the running version; a real fallback ----------
+const checkWith = (h, args, extra) => new Promise((ok) => {
+  const c = spawn(process.execPath, [path.join(h.clerk, 'run.js'), 'update.js', ...args], { env: childEnv(h, extra) });
+  let out = ''; c.stdout.on('data', (d) => { out += d; }); c.on('close', (code) => { try { ok({ code, ...JSON.parse(out.trim().split('\n').pop()) }); } catch { ok({ code, raw: out }); } });
+});
+const ageState = (h) => { const f = path.join(h.clerk, 'update-state.json'); fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), lastCheck: '2000-01-01T00:00:00Z' })); };
+const events = (h) => Object.keys(JSON.parse(fs.readFileSync(h.settings, 'utf8')).hooks || {}).sort();
+
+test('B1 an update stopped right after the switch: the next DAILY check registers the new version\'s hooks', async () => {
+  const h = v12Home(); assert.strictEqual(install(h).status, 0);
+  const { s, url } = await server((d) => pub(d, '1.3.1', bundle('1.3.1', { 'hooks.js': sixth })));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: pubHex }));
+    const r = await checkWith(h, ['--check', '--force'], { CLERK_TEST_CRASH: 'activated' });
+    assert.strictEqual(r.code, 9, 'the update did not stop at activated');
+    assert.ok(!events(h).includes('Notification'));
+    try { fs.unlinkSync(path.join(h.clerk, 'update.lock')); } catch { /* none */ }
+    const st = path.join(h.clerk, 'update-state.json'); if (!fs.existsSync(st)) fs.writeFileSync(st, '{}');
+    fs.writeFileSync(st, JSON.stringify({ ...JSON.parse(fs.readFileSync(st, 'utf8')), lastCheck: new Date().toISOString() }));
+    const daily = await checkWith(h, ['--check']);   // checked today already: due only because the hooks are behind
+    assert.strictEqual(daily.result, 'up-to-date', JSON.stringify(daily));
+    assert.ok(events(h).includes('Notification'), 'the new event is still not registered');
+    oneClerkHandlerEach(h);
+  } finally { s.close(); }
+});
+test('B1 taking a version back removes the hook event only the newer version used', async () => {
+  const h = v12Home(); assert.strictEqual(install(h).status, 0);
+  let dir;
+  const { s, url } = await server((d) => { dir = d; pub(d, '1.3.1', bundle('1.3.1', { 'hooks.js': sixth })); });
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: pubHex }));
+    assert.strictEqual((await check(h)).result, 'updated'); assert.ok(events(h).includes('Notification'));
+    pub(dir, '1.3.0', bundle('1.3.0'));
+    assert.strictEqual((await check(h)).result, 'updated');
+    assert.ok(!events(h).includes('Notification'), 'event #6 stayed after the rollback'); oneClerkHandlerEach(h);
+  } finally { s.close(); }
+});
+test('B2 after the active folder is lost, the next update keeps the version that REALLY ran as previous', async () => {
+  const h = v12Home(); assert.strictEqual(install(h).status, 0);   // 1.3.0 active
+  let dir;
+  const { s, url } = await server((d) => { dir = d; pub(d, '1.3.1', bundle('1.3.1')); });
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: pubHex }));
+    assert.strictEqual((await check(h)).result, 'updated');
+    fs.rmSync(path.join(h.clerk, 'versions', '1.3.1'), { recursive: true, force: true });       // active lost: 1.3.0 runs
+    assert.strictEqual(require(path.join(S, 'versions.js')).runningVersion(h.clerk), '1.3.0');
+    pub(dir, '1.3.2', bundle('1.3.2'));
+    assert.strictEqual((await check(h)).result, 'updated');
+    const a = JSON.parse(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8'));
+    assert.deepStrictEqual([a.active, a.previous], ['1.3.2', '1.3.0']);
+    assert.ok(fs.existsSync(path.join(h.clerk, 'versions', '1.3.0', '.complete')), 'the working fallback was pruned');
   } finally { s.close(); }
 });

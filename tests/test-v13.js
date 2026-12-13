@@ -51,7 +51,15 @@ function seeded() {
   ].join('\n') + '\n');
   return p;
 }
-const build = (p, env) => { const r = recallCli(p, ['--index'], env); assert.strictEqual(r.status, 0, r.stderr); return r; };
+// A hook started on a project without a finished build starts a background build (recall.stamp is missing), so the
+// test's own build can meet its lock. Wait for that lock to go, then build: the test must not race the hook.
+const build = (p, env) => {
+  const lock = path.join(dirOf(p), 'recall.lock');
+  for (let i = 0; i < 100 && fs.existsSync(lock); i++) spawnSync(process.execPath, ['-e', 'setTimeout(()=>{},100)']);
+  const r = recallCli(p, ['--index'], env); assert.strictEqual(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout + r.stderr, /locked/, 'the build did not run');
+  return r;
+};
 
 test('index + search: a planted archive record is found by its words', () => {
   const p = seeded(); build(p);
