@@ -40,12 +40,14 @@ function makeLog() {
 }
 
 // The busy session: a complete record appended to the live log every 5 ms (a session writes all the time), and
-// recall.dirty touched every DIRTY_MS (default 2 s) - drainPending touches it only when a SAVED record is handed
-// over, which happens far less often than a normal append.
-function startWriter(dir) {
-  const DIRTY_MS = Number(process.env.BUSY_DIRTY_MS || 2000);
+// recall.dirty touched every dirtyMs. HARSH (20 ms) is shorter than any build attempt, the way a real first build
+// (~100 s) always outlasts the gap between two changes: that is the red control, on 8fbdfb6 the index stays empty.
+// CALM (2 s) is longer than a small publication, so the live log itself can be published while writes go on.
+const HARSH_MS = Number(process.env.BUSY_HARSH_MS || 20);
+const CALM_MS = Number(process.env.BUSY_CALM_MS || 2000);
+function startWriter(dir, dirtyMs) {
   const code = `const fs=require('fs'),p=require('path');const d=${JSON.stringify(dir)};let n=0;
-setInterval(()=>{const t=new Date();try{fs.writeFileSync(p.join(d,'recall.dirty'),'');fs.utimesSync(p.join(d,'recall.dirty'),t,t);}catch{}},${DIRTY_MS});
+setInterval(()=>{const t=new Date();try{fs.writeFileSync(p.join(d,'recall.dirty'),'');fs.utimesSync(p.join(d,'recall.dirty'),t,t);}catch{}},${dirtyMs});
 setInterval(()=>{const t=new Date();fs.appendFileSync(p.join(d,'observations.jsonl'),JSON.stringify({type:'observation',ts:t.toISOString(),session:'live',tool:'Bash',summary:'livewriter'+(n++)+' heron'})+'\\n');},5);`;
   return spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
 }
@@ -62,27 +64,30 @@ let pass = 0; let fail = 0;
 const t = (name, fn) => { try { fn(); pass++; console.log('  ok  ', name); } catch (e) { fail++; console.log('  FAIL', name, '-', e.message); } };
 
 const dir = makeLog();
-const w = startWriter(dir);
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+let w = startWriter(dir, HARSH_MS);
 sleep(150);   // the writer is running before the build starts
-let r1;
 try {
-  const t0 = Date.now(); r1 = ix.buildIndex(dir); const ms = Date.now() - t0;
-  console.log(`  build while writing: ${JSON.stringify(r1)} in ${ms} ms (${ARCHIVES} archives x ${PER})`);
-  t('1 a first usable snapshot is published while the writer runs', () => {
-    assert.ok(r1 && r1.ok !== false, 'build not ok: ' + JSON.stringify(r1));
-    assert.strictEqual(count(dir, 'lantern'), ARCHIVES * PER + 2, 'not every archive record (+ the 2 seed live records) is searchable');
+  const t0 = Date.now(); const r1 = ix.buildIndex(dir); const ms = Date.now() - t0;
+  console.log(`  build under a harsh writer (mark every ${HARSH_MS} ms): ${JSON.stringify(r1)} in ${ms} ms (${ARCHIVES} archives x ${PER})`);
+  t('1 RED CONTROL: every archive record is searchable while the writer never stops (8fbdfb6: none)', () => {
+    const n = count(dir, 'lantern');   // the 2 seed live records also say lantern, and may or may not be published yet
+    assert.ok(n === ARCHIVES * PER || n === ARCHIVES * PER + 2, `searchable archive records: ${n} of ${ARCHIVES * PER}`);
   });
   t('3 every indexed archive is complete (no half source)', () => {
     const arch = sources(dir).filter(s => s.name !== 'observations.jsonl');
     assert.strictEqual(arch.length, ARCHIVES);
     for (const s of arch) assert.strictEqual(s.offset, s.size, `${s.name} is half indexed`);
   });
-  sleep(100);
+} finally { w.kill(); }
+w = startWriter(dir, CALM_MS);
+sleep(150);
+try {
   const r2 = ix.buildIndex(dir);
-  t('2 later changes catch up while the writer still runs', () => {
-    assert.ok(r2 && r2.ok !== false, 'second build not ok: ' + JSON.stringify(r2));
+  t('2 the live log catches up while a calmer writer still runs', () => {
+    assert.ok(r2 && r2.ok !== false, 'build not ok: ' + JSON.stringify(r2));
     assert.ok(count(dir, 'heron') > 0, 'live records written during the builds are not searchable');
+    assert.strictEqual(count(dir, 'lantern'), ARCHIVES * PER + 2, 'archive records + the 2 seed live records, each once');
   });
 } finally { w.kill(); }
 const before = count(dir, 'heron');
