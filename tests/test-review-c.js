@@ -313,3 +313,28 @@ test('C5b --rebuild keeps an unchanged skill searchable (skill hits and skill_fi
     g.build({ rebuild: true }); assert.strictEqual(skills(), 1, 'after a second rebuild');
   } finally { if (old === undefined) delete process.env.CLERK_SKILL_DIRS; else process.env.CLERK_SKILL_DIRS = old; }
 }, true);
+
+test('C5c --rebuild of an unreadable index file (not a database) recovers; the release corrected later still installs', async () => {
+  const g = gen(); g.build();
+  const { INDEX_FILE } = require(path.join(S, 'recall-index.js'));
+  fs.writeFileSync(path.join(g.dir, INDEX_FILE), 'this is not a sqlite file at all, just text');
+  for (const f of ['-wal', '-shm']) { try { fs.unlinkSync(path.join(g.dir, INDEX_FILE + f)); } catch { /* none */ } }
+  g.build({ rebuild: true }); assert.strictEqual(g.day1().length, 1, 'rebuilt from the log');
+  // C4 follow-up: after a refused VERSION, the same release done right installs on a later (forced) check.
+  const crypto = require('crypto');
+  const h = B.v12Home(); assert.strictEqual(B.install(h).status, 0);
+  const j = JSON.parse(B.bundle('1.3.1').toString('utf8')); const v = Buffer.from('1.3.0\n');
+  j.files.VERSION = { sha256: crypto.createHash('sha256').update(v).digest('hex'), b64: v.toString('base64') };
+  const { s, url } = await B.server((d) => B.pub(d, '1.3.1', Buffer.from(JSON.stringify(j))));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: B.pubHex }));
+    assert.strictEqual((await B.check(h)).result, 'failed');
+  } finally { s.close(); }
+  const s2 = await B.server((d) => B.pub(d, '1.3.1', B.bundle('1.3.1')));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url: s2.url, channel: 'stable', pubkey: B.pubHex }));
+    const r = await B.check(h);
+    assert.strictEqual(r.result, 'updated', JSON.stringify(r));
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8')).active, '1.3.1');
+  } finally { s2.s.close(); }
+}, true);

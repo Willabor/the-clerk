@@ -63,7 +63,8 @@ function openWriter(clerkDir) {
   const sq = sqlite();
   const file = path.join(clerkDir, INDEX_FILE);
   let db = new sq.DatabaseSync(file);
-  const ver = db.prepare('PRAGMA user_version').get().user_version;
+  let ver;
+  try { ver = db.prepare('PRAGMA user_version').get().user_version; } catch (e) { db.close(); throw e; }   // close, or Windows cannot remove it
   const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
   if (!empty && ver !== SCHEMA) {
     db.close();
@@ -219,7 +220,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
     // transaction below, so readers keep the old snapshot until the new one commits, and a rollback keeps it. Only an
     // index that cannot be opened at all is removed, because then there is no snapshot to keep.
     try { db = openWriter(clerkDir); } catch (e) {
-      if (!rebuild) throw e;
+      // Destructive recovery only for a cache that is really unusable, never for a busy or passing error (Uran).
+      if (!rebuild || !/not a database|malformed|corrupt/i.test(String(e && e.message))) throw e;
       for (const f of [INDEX_FILE, INDEX_FILE + '-wal', INDEX_FILE + '-shm']) { try { fs.unlinkSync(path.join(clerkDir, f)); } catch { /* none */ } }
       db = openWriter(clerkDir);
     }
