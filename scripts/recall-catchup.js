@@ -83,6 +83,8 @@ function catchUpArchives(db, clerkDir, st, pairing, d) {
     try {
       pairing.attach(st, db, clerkDir, pairingDeps);
       if (!st.waitInfo.ok) throw new Relist('the saved queue changed while it was read');
+      // A copy: the late prompts added below must not pollute the queue baseline compared before COMMIT (Uran on f086f0d9).
+      st.waiting = new Map([...st.waitInfo.map].map(([k, v]) => [k, [...v]]));
       const seenLive = getSrc.get(LIVE);
       const liveFrom = seenLive && liveIndexed(seenLive) ? seenLive.offset : 0;
       const live = readLive(clerkDir, liveFrom);
