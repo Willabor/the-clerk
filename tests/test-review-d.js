@@ -188,3 +188,81 @@ test('G6b the cut after the append, then a rotation, with the archive stamped ex
   common.appendRecord(dir, { type: 'observation', tick: 3 });
   assert.strictEqual(count(dir, '"boundary":1'), 1, 'the record at the time boundary was written again');
 });
+test('G11 an archive compressed between the listing and its read makes the lookup unsure: the claim is kept, then written once', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
+  const rec = { type: 'observation', compressedMeanwhile: 1, clerk_eid: 'e-gz' };
+  pendingOf(dir, rec, deadPid());
+  bigLog(dir); fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  // a rotation that renames but has not compressed yet: the archive is a plain .jsonl
+  const realGz = require('zlib').gzipSync; let plain;
+  const comp = rotate.maybeRotate; // run the real rotation, then put the plain archive back to simulate "not compressed yet"
+  assert.ok(comp(dir, 1));
+  const gz = fs.readdirSync(dir).find((f) => /_archive_.*\.gz$/.test(f)); plain = gz.replace(/\.gz$/, '');
+  fs.writeFileSync(path.join(dir, plain), require('zlib').gunzipSync(fs.readFileSync(path.join(dir, gz)))); fs.unlinkSync(path.join(dir, gz));
+  // the lookup lists the plain archive; just before it is read, compression publishes the .gz and removes the plain file
+  const realRead = fs.readFileSync; let fired = false;
+  fs.readFileSync = function (f, ...a) {
+    if (!fired && String(f).endsWith(plain)) { fired = true; fs.writeFileSync(path.join(dir, plain + '.gz'), realGz(realRead(f))); fs.unlinkSync(f); }
+    return realRead.call(this, f, ...a);
+  };
+  try { common.appendRecord(dir, { type: 'observation', tick: 4 }); } finally { fs.readFileSync = realRead; }
+  assert.ok(fired, 'the compression pause was not reached');
+  assert.strictEqual(count(dir, '"compressedMeanwhile":1'), 1, 'written again although it was in the archive');
+  common.appendRecord(dir, { type: 'observation', tick: 5 });      // a later writer looks again (claim of a live pid is ours: retried after exit)
+  assert.strictEqual(count(dir, '"compressedMeanwhile":1'), 1);
+});
+test('G12 a reply saved during a rotation and written after the next prompt is never paired with that next prompt', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const ix = require(path.join(S, 'recall-index.js'));
+  const ts = '2026-12-13T12:00:00Z';
+  common.appendRecord(dir, { type: 'user_prompt', ts, session: 's', message: 'how many cobalt umbrellas' });
+  const r = mark(dir, 'rotating', process.pid + '-holdreply');
+  process.env.CLERK_APPEND_WAIT_MS = '30';
+  try { common.appendRecord(dir, { type: 'observation', ts, session: 's', tool: 'post_to_chat', summary: 'Seven cobalt umbrellas on shelf' }); }
+  finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  fs.unlinkSync(r);
+  common.appendRecord(dir, { type: 'user_prompt', ts, session: 's', message: 'where are the orchard peaches' });   // drains the reply after itself
+  const b = ix.buildIndex(dir); assert.ok(b.ok, JSON.stringify(b));
+  const db = new (require('node:sqlite').DatabaseSync)(path.join(dir, ix.INDEX_FILE));
+  try {
+    const told = db.prepare("SELECT told FROM episodes WHERE ask LIKE '%orchard%'").get();
+    assert.ok(!told || !told.told || !/cobalt/.test(told.told), 'the late reply was paired with the NEXT prompt: ' + JSON.stringify(told));
+    assert.ok(db.prepare("SELECT count(*) n FROM hits WHERE hits MATCH 'cobalt AND shelf'").get().n >= 1, 'the late reply is not searchable');
+  } finally { db.close(); }
+}, true);
+test('G13 fresh saved records always make progress in the hook, even when the uncertain lookup can never finish', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
+  const d1 = deadPid();
+  pendingOf(dir, { type: 'observation', unsure: 1, clerk_eid: 'e-unsure' }, d1);                    // needs the lookup
+  for (let i = 0; i < 5; i++) pendingOf(dir, { type: 'observation', fresh: i, clerk_eid: 'e-fresh-' + i });   // never claimed
+  const realRead = fs.readFileSync;                                     // every archive/log read is very slow
+  fs.writeFileSync(path.join(dir, 'observations.jsonl'), '');
+  fs.readFileSync = function (f, ...a) { if (/observations/.test(String(f))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400); return realRead.call(this, f, ...a); };
+  const t0 = Date.now();
+  try { common.appendRecord(dir, { type: 'observation', now: 1 }); } finally { fs.readFileSync = realRead; }
+  assert.ok(Date.now() - t0 < 1500, 'the hook waited ' + (Date.now() - t0) + ' ms');
+  for (let i = 0; i < 5; i++) assert.strictEqual(count(dir, '"fresh":' + i), 1, 'fresh record ' + i);
+  assert.strictEqual(count(dir, '"now":1'), 1);
+  assert.strictEqual(count(dir, '"unsure":1'), 0, 'the uncertain one was written without a finished lookup');
+  assert.strictEqual(common.recoverPending(dir), 1, 'the background recovery (long budget) writes the uncertain one');
+  assert.strictEqual(count(dir, '"unsure":1'), 1); assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'pending')), []);
+});
+test('G14 reverse case: prompt A live, prompt B saved, B\'s reply live first -> A never gets B\'s reply; all searchable', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const ix = require(path.join(S, 'recall-index.js'));
+  common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T12:00:00Z', session: 's', message: 'how many cobalt umbrellas' });
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T12:00:05Z', session: 's', tool: 'post_to_chat', summary: 'Seven cobalt umbrellas on shelf' });
+  const r = mark(dir, 'rotating', process.pid + '-holdprompt');
+  process.env.CLERK_APPEND_WAIT_MS = '30';
+  try { common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T12:01:00Z', session: 's', message: 'where are the orchard peaches' }); }
+  finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  fs.unlinkSync(r);
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T12:01:09Z', session: 's', tool: 'post_to_chat', summary: 'Peaches are in orchard row three' });   // drains B after itself
+  assert.ok(ix.buildIndex(dir).ok);
+  const db = new (require('node:sqlite').DatabaseSync)(path.join(dir, ix.INDEX_FILE));
+  try {
+    const a = db.prepare("SELECT told FROM episodes WHERE ask LIKE '%cobalt%'").get();
+    assert.ok(!a || !a.told || !/peaches/i.test(a.told), "prompt A inherited B's reply: " + JSON.stringify(a));
+    const b = db.prepare("SELECT told FROM episodes WHERE ask LIKE '%orchard%'").get();
+    assert.ok(!b || !b.told || !/cobalt/.test(b.told), "prompt B got A's reply: " + JSON.stringify(b));
+    for (const w of ['cobalt AND shelf', 'peaches AND row', 'orchard AND peaches']) assert.ok(db.prepare('SELECT count(*) n FROM hits WHERE hits MATCH ?').get(w).n >= 1, w + ' not searchable');
+  } finally { db.close(); }
+}, true);

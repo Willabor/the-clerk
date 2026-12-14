@@ -94,51 +94,95 @@ const asOnlyRotator = (clerkDir, fn) => exclusive(clerkDir, ROTATORS, ROTATORS, 
 const rotationInFlight = (clerkDir) => liveMarkers(clerkDir, ROTATORS, null) > 0;
 
 /**
- * Is the event id already in the log? Checks the live file and the archives written since `since` (ms). Returns
- * true, false, or null when it cannot tell (a read failed) - then the caller keeps the saved record for later.
+ * The event ids already in the log: ONE pass over the live file and the archives written since `since` (ms), shared
+ * by every saved record of this drain (Uran, review of 6c254964). Returns a Set, or null when it cannot tell (a listed
+ * file is gone - compressed into a .gz this listing never saw - or unreadable, or time ran out): then nothing is
+ * claimed and the saved records wait for a later writer.
  */
-function logged(clerkDir, eid, since) {
-  const needle = `"clerk_eid":"${eid}"`;
+function loggedIds(clerkDir, since, until) {
   let names; try { names = fs.readdirSync(clerkDir); } catch { return null; }
+  const ids = new Set();
   for (const f of names) {
     if (!/^observations(_archive_.*)?\.jsonl(\.gz)?$/.test(f)) continue;
+    if (Date.now() >= until) return null;
     const p = path.join(clerkDir, f);
     try {
       if (f !== 'observations.jsonl' && fs.statSync(p).mtimeMs < since - 1000) continue;
       let buf = fs.readFileSync(p); if (f.endsWith('.gz')) buf = require('zlib').gunzipSync(buf);
-      if (buf.includes(needle)) return true;
-    } catch (e) { if (e.code !== 'ENOENT') return null; }    // gone = compressed meanwhile (its .gz is listed too)
+      for (const m of buf.toString('utf8').matchAll(/"clerk_eid":"([^"]+)"/g)) ids.add(m[1]);
+    } catch { return null; }
   }
-  return false;
+  return ids;
 }
 
 /**
- * Write saved records into the log, each exactly once. Call only with a writer marker published (no rotation can
- * rename meanwhile). A record is claimed by renaming it to a name with the claimer's pid (one claimer); a claim whose
- * owner died is claimed again. Before appending, the record's event id is looked for in the log, so a claimer that
- * died after its append (or could not remove the claim) never causes a second copy. Two identical events have two ids.
+ * Write saved records into the log, each exactly once, within `budgetMs`. Call only with a writer marker published
+ * (no rotation can rename meanwhile) and AFTER the hook's own record is written, so recovery never costs the current
+ * event. Two kinds (Uran, reviews of 6c254964):
+ *  - FRESH: a saved record nobody ever claimed cannot be in the log, so it is claimed (rename: one claimer) and
+ *    appended without any lookup. This always makes progress inside the hook.
+ *  - UNCERTAIN: a claim whose claimer died may already have been appended. Its event id is looked up ONCE for all of
+ *    them (live log + archives newer than the earliest submission - 1 s); if that lookup cannot finish in the budget
+ *    or a listed file is gone or unreadable, nothing uncertain is touched. `uncertain: false` skips them (the hook
+ *    passes it when its budget is short; the background recovery started at session start passes a long budget).
+ * Two identical events have two ids and are both written.
  */
-function drainPending(clerkDir, logFile, max = 20) {
+function drainPending(clerkDir, logFile, budgetMs = 300, max = 20, { uncertain = true } = {}) {
+  const until = Date.now() + budgetMs;
   const dir = path.join(clerkDir, PENDING);
   let names; try { names = fs.readdirSync(dir).sort(); } catch { return 0; }
-  let n = 0, tried = 0;
+  const fresh = [], unsure = [];
   for (const f of names) {
-    if (tried >= max) break;                                          // bounded work per hook; the rest stay saved
     const m = /^(\d+)-[0-9a-f-]+?\.json(?:\.(\d+)-[0-9a-f]+\.claim)?$/.exec(f);
-    if (!m) continue;
-    if (m[2] && alive(Number(m[2]))) continue;                       // a live claimer is on it
+    if (!m || (m[2] && alive(Number(m[2])))) continue;               // not ours, or a live claimer is on it
+    (m[2] ? unsure : fresh).push({ f, at: Number(m[1]) });
+  }
+  let n = 0, done = 0;
+  const take = (f) => {                                               // claim by rename; returns [claimedPath, line] or null
     const base = f.replace(/\.json\..*\.claim$/, '.json');
     const claimed = path.join(dir, `${base}.${markerName()}.claim`);
-    try { fs.renameSync(path.join(dir, f), claimed); } catch { continue; }   // someone else got it
-    tried++;
-    let line; try { line = fs.readFileSync(claimed, 'utf8'); } catch { continue; }   // kept: reclaimed after we exit
-    const eid = (/"clerk_eid":"([^"]+)"/.exec(line) || [])[1];
-    const seen = eid ? logged(clerkDir, eid, Number(m[1])) : null;
-    if (seen === null) continue;                                      // cannot tell: keep it, never risk a loss
-    if (!seen) { fs.appendFileSync(logFile, line, { mode: 0o600 }); n++; }
-    drop(claimed);                                                    // if this fails, the id check stops a 2nd copy
+    try { fs.renameSync(path.join(dir, f), claimed); } catch { return null; }   // someone else got it
+    try { return [claimed, fs.readFileSync(claimed, 'utf8')]; } catch { return null; }   // kept: reclaimed after we exit
+  };
+  for (const { f } of fresh) {
+    if (done >= max || Date.now() >= until) return n;
+    const t = take(f); if (!t) continue; done++;
+    fs.appendFileSync(logFile, t[1], { mode: 0o600 }); n++;
+    drop(t[0]);                                                       // if this fails it becomes uncertain: the id check decides
+  }
+  if (!uncertain || !unsure.length) return n;
+  const seen = loggedIds(clerkDir, Math.min(...unsure.map((u) => u.at)), until);
+  if (!seen) return n;                                                // cannot tell: leave them for a later, longer try
+  for (const { f } of unsure) {
+    if (done >= max || Date.now() >= until) break;
+    const t = take(f); if (!t) continue; done++;
+    const eid = (/"clerk_eid":"([^"]+)"/.exec(t[1]) || [])[1];
+    if (!eid) continue;
+    if (!seen.has(eid)) { fs.appendFileSync(logFile, t[1], { mode: 0o600 }); seen.add(eid); n++; }
+    drop(t[0]);
   }
   return n;
+}
+
+/**
+ * Background recovery of uncertain saved records (started at session start, never waited for): a long budget, under
+ * this process's own writer marker, so no rotation renames while it looks the ids up.
+ */
+function recoverPending(clerkDir, budgetMs = 20000) {
+  let mine; try { mine = publish(clerkDir, WRITERS); } catch { return 0; }
+  try {
+    const until = Date.now() + budgetMs;
+    while (liveMarkers(clerkDir, ROTATING, null)) { if (Date.now() >= until) return 0; drop(mine); mine = null; nap(5); mine = publish(clerkDir, WRITERS); }
+    return drainPending(clerkDir, path.join(clerkDir, 'observations.jsonl'), until - Date.now(), 200);
+  } catch { return 0; } finally { if (mine) drop(mine); }
+}
+function recoverInBackground(clerkDir) {
+  try {
+    if (!fs.readdirSync(path.join(clerkDir, PENDING)).some((f) => f.endsWith('.claim'))) return false;
+    const k = require('child_process').spawn(process.execPath, [__filename, '--recover', clerkDir],
+      { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, CLERK_OFF: '1' } });
+    k.unref(); return true;
+  } catch { return false; }
 }
 
 /** Append one record. The file is created 0600 (POSIX); on Windows see secure.js. */
@@ -160,15 +204,22 @@ function appendRecord(clerkDir, record) {
   try { mine = publish(clerkDir, WRITERS); } catch { return save(); }   // cannot announce the write: save it instead
   try {
     while (liveMarkers(clerkDir, ROTATING, null)) {
+      // Step back while a rotation is announced: a waiting writer must not hold its marker, or the rotation (which
+      // waits for writer markers to clear) and the writers starve each other. Publish again and look again.
+      drop(mine); mine = null;
       if (Date.now() >= until) return save();
       nap(3);
+      try { mine = publish(clerkDir, WRITERS); } catch { return save(); }
     }
-    drainPending(clerkDir, logFile);
-    fs.appendFileSync(logFile, JSON.stringify(record) + '\n', { mode: 0o600 });
-  } finally { drop(mine); }
+    fs.appendFileSync(logFile, JSON.stringify(record) + '\n', { mode: 0o600 });   // this event first, always
+    try { drainPending(clerkDir, logFile, 300, 20, { uncertain: true }); } catch { /* optional here; the records stay saved */ }
+  } finally { if (mine) drop(mine); }
   return logFile;
 }
 
 const OK = JSON.stringify({ continue: true, suppressOutput: true });
 
-module.exports = { projectDir, clerkDirFor, isOff, appendRecord, whenNoWriters, asOnlyRotator, rotationInFlight, drainPending, liveMarkers, OK };
+module.exports = { projectDir, clerkDirFor, isOff, appendRecord, whenNoWriters, asOnlyRotator, rotationInFlight, drainPending,
+  recoverPending, recoverInBackground, liveMarkers, OK };
+
+if (require.main === module && process.argv[2] === '--recover' && process.argv[3]) recoverPending(process.argv[3]);

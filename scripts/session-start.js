@@ -145,6 +145,7 @@ async function main() {
     // Auto-rotate if file is too large
     maybeRotate(clerkDir);
     compressOld(clerkDir);   // gzip plain archives left by v1.0/1.1, a few per start
+    try { require('./common').recoverInBackground(clerkDir); } catch { /* saved records wait for the next writer */ }   // the log itself, not recall
     // v1.3 recall: bring the search index up to date in the background (never waited for; no-op on old Node).
     if (process.env.CLERK_RECALL !== '0') {   // the opt-out stops indexing too, not only the hint (Uran A5)
       try { require('./recall').refreshInBackground(clerkDir, 0); } catch { /* recall is optional */ }

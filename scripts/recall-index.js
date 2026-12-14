@@ -123,6 +123,20 @@ function addLines(st, src, lines) {
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r)) continue;   // a null/odd row must not stop the build
     const session = String(r.session || '');
+    if (r.clerk_eid) {
+      // A record written late from the saved queue: searchable, but never paired (Uran, reviews of 6c254964). It goes
+      // into an episode of its own. A late PROMPT also means replies of this session from its time on may answer it
+      // rather than the earlier prompt: those pairings are withdrawn, and the session continues in an episode with no
+      // question until its next real prompt. Abstaining is the point: no pairing is better than a wrong one.
+      if (r.type === 'user_prompt' && session && r.ts) {
+        st.unpair(src, session, String(r.ts));
+        const after = src + '#after-late:' + r.clerk_eid;
+        st.cur.set(session, after); st.setState.run(src, session, after);
+      }
+      const dl = docOf(r); if (!dl) continue;
+      st.ins.run(dl.text, dl.ts, dl.session, dl.tool, src, src + '#late:' + r.clerk_eid);
+      n++; continue;
+    }
     if (r.type === 'user_prompt') {
       st.ep++;
       st.cur.set(session, src + '#' + st.ep);
@@ -241,6 +255,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       setState: db.prepare('INSERT OR REPLACE INTO ep_state (src, session, ep) VALUES (?, ?, ?)'),
       setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
+    const unpairQ = db.prepare("UPDATE episodes SET told = NULL, told_ts = NULL WHERE told_ts >= ? AND ep IN (SELECT DISTINCT ep FROM hits WHERE session = ?)");
+    st.unpair = (src, session, ts) => unpairQ.run(ts, session);
     const live = path.join(clerkDir, 'observations.jsonl');
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
