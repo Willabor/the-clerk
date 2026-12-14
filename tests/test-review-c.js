@@ -338,3 +338,6 @@ test('C5c --rebuild of an unreadable index file (not a database) recovers; the r
     assert.strictEqual(JSON.parse(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8')).active, '1.3.1');
   } finally { s2.s.close(); }
 }, true);
+
+
+require('./test-review-d.js');

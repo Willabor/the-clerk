@@ -62,22 +62,25 @@ function openReader(clerkDir) {
 function openWriter(clerkDir) {
   const sq = sqlite();
   const file = path.join(clerkDir, INDEX_FILE);
-  let db = new sq.DatabaseSync(file);
-  let ver;
-  try { ver = db.prepare('PRAGMA user_version').get().user_version; } catch (e) { db.close(); throw e; }   // close, or Windows cannot remove it
-  const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
-  if (!empty && ver !== SCHEMA) {
-    db.close();
-    for (const f of [file, file + '-wal', file + '-shm']) { try { fs.unlinkSync(f); } catch { /* none */ } }
+  let db = null;
+  // Every setup step closes the current handle on failure, or Windows cannot remove the file afterwards (Uran).
+  try {
     db = new sq.DatabaseSync(file);
-  }
-  db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
-    CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
-      src UNINDEXED, ep UNINDEXED, tokenize = 'unicode61');
-    CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER, ep INTEGER, head TEXT);
-    CREATE TABLE IF NOT EXISTS episodes (ep TEXT PRIMARY KEY, ask TEXT, ask_ts TEXT, told TEXT, told_ts TEXT);
-    CREATE TABLE IF NOT EXISTS ep_state (src TEXT, session TEXT, ep TEXT, PRIMARY KEY (src, session));
-    PRAGMA user_version = ${SCHEMA};`);
+    const ver = db.prepare('PRAGMA user_version').get().user_version;
+    const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
+    if (!empty && ver !== SCHEMA) {
+      db.close(); db = null;
+      for (const f of [file, file + '-wal', file + '-shm']) { try { fs.unlinkSync(f); } catch { /* none */ } }
+      db = new sq.DatabaseSync(file);
+    }
+    db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
+      CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
+        src UNINDEXED, ep UNINDEXED, tokenize = 'unicode61');
+      CREATE TABLE IF NOT EXISTS sources (name TEXT PRIMARY KEY, size INTEGER, offset INTEGER, ep INTEGER, head TEXT);
+      CREATE TABLE IF NOT EXISTS episodes (ep TEXT PRIMARY KEY, ask TEXT, ask_ts TEXT, told TEXT, told_ts TEXT);
+      CREATE TABLE IF NOT EXISTS ep_state (src TEXT, session TEXT, ep TEXT, PRIMARY KEY (src, session));
+      PRAGMA user_version = ${SCHEMA};`);
+  } catch (e) { if (db) { try { db.close(); } catch { /* closed */ } } throw e; }
   if (process.platform !== 'win32') { try { fs.chmodSync(file, 0o600); } catch { /* best effort */ } }
   return db;
 }

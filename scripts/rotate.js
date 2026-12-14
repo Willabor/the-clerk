@@ -120,11 +120,16 @@ function maybeRotate(clerkDir, maxBytes = MAX_SIZE_BYTES) {
       archive = path.join(clerkDir, `observations_archive_${date}${n ? '_' + n : ''}.jsonl`);
       n++;
     } while (fs.existsSync(archive) || fs.existsSync(archive + '.gz'));
-    try { fs.renameSync(logFile, archive); } catch { return false; }   // busy on Windows: retry next call
+    // The rename waits for any append in progress and blocks new ones for that instant only; if a writer holds the
+    // guard longer, rotation defers to the next call (settle and compression stay outside the guard).
+    let moved = false;
+    const g = require('./common').withAppendGuard(clerkDir, () => { try { fs.renameSync(logFile, archive); moved = true; } catch { /* busy on Windows */ } }, 200);
+    if (!g.held || !moved) return false;   // retry next call
     settle(archive);
     const records = parseLines(fs.readFileSync(archive, 'utf-8'));
-    if (!fs.existsSync(logFile)) fs.writeFileSync(logFile, '', { mode: 0o600 });
-    fs.appendFileSync(logFile, JSON.stringify(buildRotationSummary(records)) + '\n');
+    // The summary append creates the new live file itself: a capture may already have created it after the rename,
+    // and a truncating "write empty" would erase that record (Uran, review of c3eb57f3).
+    fs.appendFileSync(logFile, JSON.stringify(buildRotationSummary(records)) + '\n', { mode: 0o600 });
     const gz = compressFile(archive);
     const idx = readIndex(clerkDir);
     idx[path.basename(gz || archive)] = records.length;

@@ -159,7 +159,7 @@ async function main() {
       session: session_id,
       cwd: cwd
     };
-    fs.appendFileSync(logFile, JSON.stringify(sessionRecord) + '\n');
+    require('./common').appendRecord(clerkDir, sessionRecord);   // the shared append guard (Uran, review of c3eb57f3)
 
     // Gather stats (efficiently — no full file read for large files)
     const stats = getQuickStats(logFile);
