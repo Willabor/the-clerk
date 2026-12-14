@@ -129,8 +129,8 @@ function addLines(st, src, lines) {
       // rather than the earlier prompt: those pairings are withdrawn, and the session continues in an episode with no
       // question until its next real prompt. Abstaining is the point: no pairing is better than a wrong one.
       if (r.type === 'user_prompt' && session && r.ts) {
-        st.unpair(src, session, String(r.ts));
         const after = src + '#after-late:' + r.clerk_eid;
+        st.unpair(after, session, String(r.ts));
         st.cur.set(session, after); st.setState.run(src, session, after);
       }
       const dl = docOf(r); if (!dl) continue;
@@ -256,7 +256,9 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
     const unpairQ = db.prepare("UPDATE episodes SET told = NULL, told_ts = NULL WHERE told_ts >= ? AND ep IN (SELECT DISTINCT ep FROM hits WHERE session = ?)");
-    st.unpair = (src, session, ts) => unpairQ.run(ts, session);
+    // ...and the rows of this session from that time on leave the earlier question's episode (they stay searchable).
+    const moveQ = db.prepare("UPDATE hits SET ep = ? WHERE session = ? AND ts >= ? AND ep NOT LIKE '%#late:%'");
+    st.unpair = (after, session, ts) => { unpairQ.run(ts, session); moveQ.run(after, session, ts); };
     const live = path.join(clerkDir, 'observations.jsonl');
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process

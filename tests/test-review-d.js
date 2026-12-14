@@ -266,3 +266,20 @@ test('G14 reverse case: prompt A live, prompt B saved, B\'s reply live first -> 
     for (const w of ['cobalt AND shelf', 'peaches AND row', 'orchard AND peaches']) assert.ok(db.prepare('SELECT count(*) n FROM hits WHERE hits MATCH ?').get(w).n >= 1, w + ' not searchable');
   } finally { db.close(); }
 }, true);
+test('G15 reverse case, answer side: the reply to a saved prompt does not name the earlier prompt as its question', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const ix = require(path.join(S, 'recall-index.js'));
+  common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T13:00:00Z', session: 't', message: 'Count the cobalt umbrellas' });
+  const r = mark(dir, 'rotating', process.pid + '-holdprompt2');
+  process.env.CLERK_APPEND_WAIT_MS = '30';
+  try { common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T13:01:00Z', session: 't', message: 'Check the orchard peaches' }); }
+  finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  fs.unlinkSync(r);
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T13:01:09Z', session: 't', tool: 'post_to_chat', summary: 'Nine orchard peaches in crate' });
+  assert.ok(ix.buildIndex(dir).ok);
+  const db = new (require('node:sqlite').DatabaseSync)(path.join(dir, ix.INDEX_FILE));
+  try {
+    const h = db.prepare("SELECT e.ask FROM hits h LEFT JOIN episodes e ON e.ep = h.ep WHERE hits MATCH 'nine AND crate'").get();
+    assert.ok(h, 'the reply is not searchable');
+    assert.ok(!h.ask || !/cobalt/.test(h.ask), "the reply names the EARLIER prompt as its question: " + JSON.stringify(h));
+  } finally { db.close(); }
+}, true);
