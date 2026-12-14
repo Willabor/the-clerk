@@ -148,3 +148,52 @@ test('G23 an archive re-read (compressed) after a late prompt of its session was
     const a = episodeOf(dir, 'cobalt AND umbrellas'); assert.ok(a && !/peaches/i.test(a.told || ''), (rebuild ? 'rebuild: ' : '') + 'A was given b: ' + JSON.stringify(a));
   }
 }, true);
+test('G24 a saved prompt handed over during a build (claimed, appended, claim cleared) is never published as A->b', () => {
+  const dir = guardDir(); const ix = require(path.join(S, 'recall-index.js')); const common = require(path.join(S, 'common.js'));
+  const live = (rec) => fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  live({ type: 'user_prompt', ts: '2026-12-13T20:00:00Z', session: 'g24', message: 'Count the cobalt umbrellas' });
+  assert.ok(ix.buildIndex(dir).ok);
+  const bName = pendingOf(dir, { type: 'user_prompt', ts: '2026-12-13T20:01:00Z', session: 'g24', message: 'Check the orchard peaches', clerk_eid: 'e-g24' });
+  live({ type: 'observation', ts: '2026-12-13T20:01:09Z', session: 'g24', tool: 'post_to_chat', summary: 'Nine peaches in crate' });
+  // the builder's first queue listing does not see B yet (saved just after it); before the second listing B is written
+  // to the log and its claim cleared, so both listings look the same (empty)
+  const realList = fs.readdirSync; let n = 0, drained = -1;
+  fs.readdirSync = function (d, ...a) {
+    const pend = String(d).endsWith('pending');
+    if (pend) n++;
+    if (pend && n === 1) return realList.call(this, d, ...a).filter((f) => f !== bName);
+    if (pend && n === 2) { fs.readdirSync = realList; try { drained = common.drainPending(dir, path.join(dir, 'observations.jsonl')); } finally { fs.readdirSync = patched; } }
+    return realList.call(this, d, ...a);
+  };
+  const patched = fs.readdirSync;
+  try { assert.ok(ix.buildIndex(dir).ok); } finally { fs.readdirSync = realList; }
+  assert.strictEqual(drained, 1, 'the handover did not happen during the build');
+  const a = episodeOf(dir, 'cobalt AND umbrellas'); assert.ok(a && !/peaches/i.test(a.told || ''), 'A->b was published: ' + JSON.stringify(a));
+}, true);
+test('G25 a hidden prompt (a task-notification wake) is still a turn boundary: A is never given the wake\'s answer', () => {
+  const dir = guardDir(); const ix = require(path.join(S, 'recall-index.js')); const common = require(path.join(S, 'common.js'));
+  common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T21:00:00Z', session: 'g25', message: 'Count the cobalt umbrellas' });
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T21:00:05Z', session: 'g25', tool: 'post_to_chat', summary: 'Seven cobalt umbrellas' });
+  const r = mark(dir, 'rotating', process.pid + '-holdwake');
+  process.env.CLERK_APPEND_WAIT_MS = '30';
+  try { common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T21:01:00Z', session: 'g25', message: '<task-notification>a background task finished</task-notification>' }); }
+  finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  fs.unlinkSync(r);
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T21:01:05Z', session: 'g25', tool: 'Read', summary: 'read a file' });   // drains the wake
+  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T21:01:09Z', session: 'g25', tool: 'post_to_chat', summary: 'The background job is done' });
+  for (const rebuild of [false, true]) {
+    assert.ok(ix.buildIndex(dir, { rebuild }).ok);
+    const a = episodeOf(dir, 'cobalt AND umbrellas');
+    assert.ok(a && /Seven cobalt umbrellas/.test(a.told || ''), (rebuild ? 'rebuild: ' : '') + 'A was given the wake\'s answer: ' + JSON.stringify(a));
+  }
+  assert.ok(!require(path.join(S, 'recall-dates.js')).dayRecall(dir, '2026-12-13').some((x) => !x.text.replace(/^USER:\s*/, '').trim()), 'an empty boundary row shows in date recall');
+}, true);
+test('G26 8,000 rows after one late prompt index in seconds, not minutes', () => {
+  const dir = guardDir(); const ix = require(path.join(S, 'recall-index.js'));
+  const lines = [JSON.stringify({ type: 'user_prompt', ts: '2026-12-13T22:00:00Z', session: 'g26', message: 'first question' }),
+    JSON.stringify({ type: 'user_prompt', ts: '2026-12-13T22:00:01Z', session: 'g26', message: 'late question', clerk_eid: 'e-g26' })];
+  for (let i = 0; i < 8000; i++) lines.push(JSON.stringify({ type: 'observation', ts: '2026-12-13T22:00:02Z', session: 'g26', tool: 'Read', summary: 'row ' + i }));
+  fs.writeFileSync(path.join(dir, 'observations.jsonl'), lines.join('\n') + '\n');
+  const t0 = Date.now(); assert.ok(ix.buildIndex(dir).ok); const ms = Date.now() - t0;
+  assert.ok(ms < 8000, 'indexing took ' + ms + ' ms');
+}, true);

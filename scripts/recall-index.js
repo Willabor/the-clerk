@@ -133,9 +133,10 @@ function addLines(st, src, lines) {
       if (r.type === 'user_prompt' && session && r.ts) {
         // Only up to the session's next real prompt: rows after that belong to it (Uran, review of 58004385).
         st.unpair(src, session, String(r.ts), st.nextPrompt(session, String(r.ts)));
-        st.lateSessions.add(session);
+        st.lateSessions.add(session); st.seenPrompt(session, String(r.ts), true);
       }
-      const dl = docOf(r); if (!dl) continue;
+      const dl = docOf(r);
+      if (!dl) { if (r.type === 'user_prompt' && session) st.ins.run('', String(r.ts || ''), session, 'USER-WAKE', src, src + '#late:' + r.clerk_eid); continue; }
       st.ins.run(dl.text, dl.ts, dl.session, dl.tool, src, src + '#late:' + r.clerk_eid);
       n++; continue;
     }
@@ -156,7 +157,13 @@ function addLines(st, src, lines) {
       }
     }
     const d = docOf(r);
-    if (!d) continue;
+    if (!d) {
+      // A prompt search hides (a <task-notification> wake, an empty prompt) is still a TURN BOUNDARY: an empty,
+      // unsearchable row of its own type marks it for the pairing rules (Uran, review of 03838003).
+      if (r.type === 'user_prompt' && session) { st.ins.run('', String(r.ts || ''), session, 'USER-WAKE', src, st.cur.get(session) || ''); st.seenPrompt(session, String(r.ts || ''), false); }
+      continue;
+    }
+    if (r.type === 'user_prompt' && session) st.seenPrompt(session, String(r.ts || ''), false);
     if (!st.cur.has(session)) st.cur.set(session, (st.getState.get(src, session) || {}).ep || src + '#0:' + session);
     const ep = st.cur.get(session);
     st.ins.run(d.text, d.ts, d.session, d.tool, src, ep);
@@ -285,6 +292,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         // Pairing state is built fresh INSIDE each attempt: the saved queue, the late prompts already indexed, an empty
         // session map. A rolled-back attempt leaves nothing behind (Uran, review of 50d2a1b9).
         pairing.attach(st, db, clerkDir, { CHAT_TOOL, EP_TEXT, readable });
+        const dirtyAt = (() => { try { return fs.statSync(path.join(clerkDir, DIRTY_FILE)).mtimeMs; } catch { return 0; } })();
         if (!st.waitInfo.ok) throw new Rotated('the saved queue changed while it was read');
         for (const a of gen.list) {
           const seen = getSrc.get(a.key);
@@ -325,7 +333,10 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         }
         // The publication boundary: the same generation must still be on disk.
         const q = pairing.waitingPrompts(clerkDir);
-        const moved = rotating(clerkDir) || listing(clerkDir).sig !== gen.sig || !q.ok || q.sig !== st.waitInfo.sig ||
+        // A saved record handed over to the log during this attempt (claimed, appended, claim cleared) leaves the queue
+        // looking unchanged; drainPending marks recall.dirty right after each such append (Uran, review of 03838003).
+        let dirtyNow = 0; try { dirtyNow = fs.statSync(path.join(clerkDir, DIRTY_FILE)).mtimeMs; } catch { /* none */ }
+        const moved = rotating(clerkDir) || listing(clerkDir).sig !== gen.sig || !q.ok || q.sig !== st.waitInfo.sig || dirtyNow !== dirtyAt ||
           (fd !== null ? !stillSame(live, fd, from, id) : fs.existsSync(live));
         if (moved) throw new Rotated('the logs changed during the build');
         db.exec('COMMIT');
