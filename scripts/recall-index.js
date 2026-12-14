@@ -21,7 +21,23 @@ const crypto = require('crypto');
 const { redact } = require('./redact');
 
 const INDEX_FILE = 'recall.db';
+const ISOLATE = 'isolate:';                          // a session state: every row alone until its next real prompt
+
+/** Per session, the earliest time of a PROMPT still waiting in the saved queue (pending/, claimed or not). */
+function waitingPrompts(clerkDir) {
+  const out = new Map(); let names;
+  try { names = fs.readdirSync(path.join(clerkDir, 'pending')); } catch { return out; }
+  for (const f of names) {
+    if (!/\.json($|\.)/.test(f)) continue;
+    try {
+      const r = JSON.parse(fs.readFileSync(path.join(clerkDir, 'pending', f), 'utf8'));
+      if (r && r.type === 'user_prompt' && r.session && r.ts && (!out.has(r.session) || r.ts < out.get(r.session))) out.set(r.session, String(r.ts));
+    } catch { /* being written or claimed meanwhile */ }
+  }
+  return out;
+}
 const STAMP_FILE = 'recall.stamp';
+const DIRTY_FILE = 'recall.dirty';                   // touched by common.drainPending after it writes a saved record
 const LOCK_FILE = 'recall.lock';
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const READER_BUSY_MS = 100;
@@ -129,15 +145,25 @@ function addLines(st, src, lines) {
       // rather than the earlier prompt: those pairings are withdrawn, and the session continues in an episode with no
       // question until its next real prompt. Abstaining is the point: no pairing is better than a wrong one.
       if (r.type === 'user_prompt' && session && r.ts) {
-        const after = src + '#after-late:' + r.clerk_eid;
-        st.unpair(after, session, String(r.ts));
-        st.cur.set(session, after); st.setState.run(src, session, after);
+        // Only up to the session's next real prompt: rows after that belong to it (Uran, review of 58004385).
+        const next = st.nextPrompt(session, String(r.ts));
+        st.unpair(src, session, String(r.ts), next);
+        if (!next) { const iso = ISOLATE + r.clerk_eid; st.cur.set(session, iso); st.setState.run(src, session, iso); }
       }
       const dl = docOf(r); if (!dl) continue;
       st.ins.run(dl.text, dl.ts, dl.session, dl.tool, src, src + '#late:' + r.clerk_eid);
       n++; continue;
     }
+    // Rows that may answer a prompt still waiting in the saved queue (or that follow a late prompt with no real prompt
+    // after it) are searchable but paired with nothing: each gets an episode of its own (Uran, review of 58004385).
+    if (r.type !== 'user_prompt' && session && ((st.waiting.get(session) && String(r.ts || '') >= st.waiting.get(session))
+        || String(st.cur.get(session) || (st.getState.get(src, session) || {}).ep || '').startsWith(ISOLATE))) {
+      const di = docOf(r); if (!di) continue;
+      st.ins.run(di.text, di.ts, di.session, di.tool, src, src + '#alone:' + (++st.alone));
+      n++; continue;
+    }
     if (r.type === 'user_prompt') {
+      if (st.waiting.get(session) && String(r.ts || '') > st.waiting.get(session)) st.waiting.delete(session);   // a real prompt after it ends the doubt
       st.ep++;
       st.cur.set(session, src + '#' + st.ep);
       st.setState.run(src, session, src + '#' + st.ep);
@@ -229,6 +255,7 @@ function listing(clerkDir) {
  * If it never settles it returns not-ok and writes no stamp, so the refresh stays due. Only COMPLETE lines are indexed.
  */
 function buildIndex(clerkDir, { rebuild = false } = {}) {
+  const started = Date.now();   // the stamp carries the START time: a record written during the build makes it stale
   if (!fs.existsSync(clerkDir)) return { ok: false, why: 'no clerk dir' };
   if (!sqlite()) return { ok: false, why: 'node:sqlite unavailable' };
   if (!lock(clerkDir)) return { ok: false, why: 'locked' };
@@ -255,10 +282,20 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       setState: db.prepare('INSERT OR REPLACE INTO ep_state (src, session, ep) VALUES (?, ?, ?)'),
       setAsk: db.prepare('INSERT INTO episodes (ep, ask, ask_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET ask = excluded.ask, ask_ts = excluded.ask_ts'),
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
-    const unpairQ = db.prepare("UPDATE episodes SET told = NULL, told_ts = NULL WHERE told_ts >= ? AND ep IN (SELECT DISTINCT ep FROM hits WHERE session = ?)");
-    // ...and the rows of this session from that time on leave the earlier question's episode (they stay searchable).
-    const moveQ = db.prepare("UPDATE hits SET ep = ? WHERE session = ? AND ts >= ? AND ep NOT LIKE '%#late:%'");
-    st.unpair = (after, session, ts) => { unpairQ.run(ts, session); moveQ.run(after, session, ts); };
+    // A late prompt at time T: pairings of its session made in [T, next real prompt) are withdrawn, and those rows each
+    // move to an episode of their own (still searchable, never sharing a later outcome).
+    const END = '\uffff';
+    const unpairQ = db.prepare("UPDATE episodes SET told = NULL, told_ts = NULL WHERE told_ts >= ? AND told_ts < ? AND ep IN (SELECT DISTINCT ep FROM hits WHERE session = ?)");
+    const rowsQ = db.prepare("SELECT rowid FROM hits WHERE session = ? AND ts >= ? AND ts < ? AND tool <> 'USER' AND ep NOT LIKE '%#late:%' AND ep NOT LIKE '%#alone:%'");
+    const moveQ = db.prepare('UPDATE hits SET ep = ? WHERE rowid = ?');
+    const nextQ = db.prepare("SELECT min(ts) t FROM hits WHERE session = ? AND ts > ? AND tool = 'USER' AND ep NOT LIKE '%#late:%'");
+    st.nextPrompt = (session, ts) => (nextQ.get(session, ts) || {}).t || null;
+    st.unpair = (src, session, ts, next) => {
+      unpairQ.run(ts, next || END, session);
+      for (const { rowid } of rowsQ.all(session, ts, next || END)) moveQ.run(src + '#alone:' + (++st.alone), rowid);
+    };
+    st.alone = Date.now();                                 // unique per build, also across incremental builds
+    st.waiting = waitingPrompts(clerkDir);
     const live = path.join(clerkDir, 'observations.jsonl');
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
@@ -315,7 +352,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         if (moved) throw new Rotated('the logs changed during the build');
         db.exec('COMMIT');
         stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
-        fs.writeFileSync(path.join(clerkDir, STAMP_FILE), new Date().toISOString());
+        const sf = path.join(clerkDir, STAMP_FILE);
+        fs.writeFileSync(sf, new Date(started).toISOString()); fs.utimesSync(sf, started / 1000, started / 1000);
         return stats;
       } catch (e) {
         try { db.exec('ROLLBACK'); } catch { /* committed or none */ }
@@ -334,7 +372,9 @@ function refreshInBackground(clerkDir, maxAgeMs = 10 * 60 * 1000) {
   try {
     if (!sqlite()) return false;
     const stamp = path.join(clerkDir, STAMP_FILE);
-    if (fs.existsSync(stamp) && Date.now() - fs.statSync(stamp).mtimeMs < maxAgeMs) return false;
+    // A recovered (late) record makes every generation started before it stale, whatever its age (Uran, 58004385).
+    let dirty = 0; try { dirty = fs.statSync(path.join(clerkDir, DIRTY_FILE)).mtimeMs; } catch { /* none */ }
+    if (fs.existsSync(stamp)) { const t = fs.statSync(stamp).mtimeMs; if (Date.now() - t < maxAgeMs && dirty <= t) return false; }
     const lockFile = path.join(clerkDir, LOCK_FILE);
     if (fs.existsSync(lockFile) && Date.now() - fs.statSync(lockFile).mtimeMs <= LOCK_STALE_MS) return false;
     const { spawn } = require('child_process');

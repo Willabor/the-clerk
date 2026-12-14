@@ -127,7 +127,14 @@ function loggedIds(clerkDir, since, until) {
  *    passes it when its budget is short; the background recovery started at session start passes a long budget).
  * Two identical events have two ids and are both written.
  */
-function drainPending(clerkDir, logFile, budgetMs = 300, max = 20, { uncertain = true } = {}) {
+function drainPending(clerkDir, logFile, budgetMs = 300, max = 20, opts = {}) {
+  const n = drainPendingOnce(clerkDir, logFile, budgetMs, max, opts);
+  // A record written late makes every index generation started before now stale (recall-index refreshInBackground
+  // compares this time with the stamp's START time). Only a touch: the hook never waits for an index.
+  if (n > 0) { try { fs.writeFileSync(path.join(clerkDir, 'recall.dirty'), String(Date.now()), { mode: 0o600 }); } catch { /* index catches up later */ } }
+  return n;
+}
+function drainPendingOnce(clerkDir, logFile, budgetMs, max, { uncertain = true } = {}) {
   const until = Date.now() + budgetMs;
   const dir = path.join(clerkDir, PENDING);
   let names; try { names = fs.readdirSync(dir).sort(); } catch { return 0; }
