@@ -145,6 +145,13 @@ async function main() {
     // Auto-rotate if file is too large
     maybeRotate(clerkDir);
     compressOld(clerkDir);   // gzip plain archives left by v1.0/1.1, a few per start
+    try { require('./common').recoverInBackground(clerkDir); } catch { /* saved records wait for the next writer */ }   // the log itself, not recall
+    // v1.3 recall: bring the search index up to date in the background (never waited for; no-op on old Node).
+    if (process.env.CLERK_RECALL !== '0') {   // the opt-out stops indexing too, not only the hint (Uran A5)
+      try { require('./recall').refreshInBackground(clerkDir, 0); } catch { /* recall is optional */ }
+    }
+    // v1.3 auto-update: once a day, in the background, only when update.json exists. Never waited for.
+    try { require('./update').checkInBackground(); } catch { /* updates are optional */ }
 
     // Record session start
     const sessionRecord = {
@@ -153,7 +160,7 @@ async function main() {
       session: session_id,
       cwd: cwd
     };
-    fs.appendFileSync(logFile, JSON.stringify(sessionRecord) + '\n');
+    require('./common').appendRecord(clerkDir, sessionRecord);   // the shared append guard (Uran, review of c3eb57f3)
 
     // Gather stats (efficiently — no full file read for large files)
     const stats = getQuickStats(logFile);
@@ -215,6 +222,9 @@ async function main() {
         context += `- Recent work: ${rotationSummary.recent_work.join(' | ')}\n`;
       }
     }
+
+    // v1.3: tell the agent its past work is searchable (the per-message hook only shows the top 5).
+    context += `Past work: node ${__dirname.replace(/\\/g, '/')}/recall.js <words> (also --skills). Run it before scoping or online research.\n`;
 
     if (stats.records <= 1 && !rotationSummary) {
       context = `[CLERK] Online | Project: ${projectName} | First session — recording started\n`;

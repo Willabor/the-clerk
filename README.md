@@ -208,15 +208,19 @@ node uninstall.js
 
 ### What `install.js` Does
 
-1. Creates `~/.claude/clerk/scripts/` directory
-2. Copies 4 hook scripts there
-3. Reads existing `~/.claude/settings.json` (or creates it)
-4. Merges Clerk hooks into the settings (preserves existing hooks from other tools)
+1. Writes the scripts to `~/.claude/clerk/versions/<version>/` and self-tests that copy in a new process
+2. Puts the stable launcher `~/.claude/clerk/run.js` in place; every hook runs `node ~/.claude/clerk/run.js <script>`
+3. Makes the version active in `~/.claude/clerk/active.json` (the one it replaces stays as the fallback)
+4. Registers one Clerk hook per event in `~/.claude/settings.json` (preserves hooks from other tools; old
+   this install's old `clerk/scripts/` entries are rewritten to the launcher, with the path in quotes; that old folder
+   is kept as the last fallback; a Clerk entry for an event the version does not use is removed)
 
 ### What `uninstall.js` Does
 
-1. Removes Clerk hook entries from `~/.claude/settings.json` (preserves other hooks)
-2. Deletes `~/.claude/clerk/scripts/`
+1. Removes exactly this install's hook entries from `~/.claude/settings.json` (other tools' hooks and their
+   matchers stay as they are). If `settings.json` does not parse, it stops and changes nothing.
+2. Only then deletes the program files: `~/.claude/clerk/scripts/`, `versions/`, `run.js`, `active.json` and the
+   update state files. Other files in `~/.claude/clerk/` stay.
 3. Does **NOT** delete per-project observation data — that's yours to keep
 
 ### Requirements

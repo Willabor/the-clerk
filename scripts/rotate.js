@@ -96,16 +96,11 @@ function compressFile(plain) {
   return gz;
 }
 
+// One rotation (or compression) at a time, by per-process markers (common.js): a second one defers. No shared lock
+// file, so nothing has to be broken by age and nobody can remove a live rotator's marker.
 function withLock(clerkDir, fn) {
-  const lock = path.join(clerkDir, '.rotate.lock');
-  let fd;
-  try { fd = fs.openSync(lock, 'wx'); }
-  catch {
-    try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock); } catch { /* gone */ }
-    return false;   // someone else is rotating; the next call retries
-  }
-  try { return fn(); }
-  finally { try { fs.closeSync(fd); fs.unlinkSync(lock); } catch { /* best effort */ } }
+  const r = require('./common').asOnlyRotator(clerkDir, fn);
+  return r.ran ? r.value : false;
 }
 
 /** Rotate observations.jsonl when it passes the limit. Returns the new archive path, or false. */
@@ -120,11 +115,16 @@ function maybeRotate(clerkDir, maxBytes = MAX_SIZE_BYTES) {
       archive = path.join(clerkDir, `observations_archive_${date}${n ? '_' + n : ''}.jsonl`);
       n++;
     } while (fs.existsSync(archive) || fs.existsSync(archive + '.gz'));
-    try { fs.renameSync(logFile, archive); } catch { return false; }   // busy on Windows: retry next call
+    // The rename runs only when no live writer is between its check and its close (common.js); otherwise rotation
+    // defers to the next call. Settle, summary and compression stay outside.
+    let moved = false;
+    const g = require('./common').whenNoWriters(clerkDir, () => { try { fs.renameSync(logFile, archive); moved = true; } catch { /* busy on Windows */ } });
+    if (!g.ran || !moved) return false;   // a live writer is mid-append (or busy on Windows): retry next call
     settle(archive);
     const records = parseLines(fs.readFileSync(archive, 'utf-8'));
-    if (!fs.existsSync(logFile)) fs.writeFileSync(logFile, '', { mode: 0o600 });
-    fs.appendFileSync(logFile, JSON.stringify(buildRotationSummary(records)) + '\n');
+    // The summary append creates the new live file itself: a capture may already have created it after the rename,
+    // and a truncating "write empty" would erase that record (Uran, review of c3eb57f3).
+    fs.appendFileSync(logFile, JSON.stringify(buildRotationSummary(records)) + '\n', { mode: 0o600 });
     const gz = compressFile(archive);
     const idx = readIndex(clerkDir);
     idx[path.basename(gz || archive)] = records.length;

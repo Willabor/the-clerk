@@ -46,6 +46,10 @@ check('ordinary JSON', '{"name":"Tax","monitors":[{"name":"1","w":1920}]}', { ca
 // --- v1.1 shapes still caught ---
 check('env assignment (v1.1)', 'CHAT_TOKEN=abcdefgh123', { caught: 'assigned-secret', secret: 'abcdefgh123' });
 check('spike-chat key (v1.1)', 'sca_abcdefghijklmnopqrst', { caught: 'spike-chat-key' });
+// --- v1.3: a password written in a chat message (seen in a recall hint, 2026-12-13) ---
+check('prose password', 'login: username: gamal password: qZx81mWpLk Log in', { caught: 'prose-password', secret: 'qZx81mWpLk', keep: 'Log in' });
+check('prose password, already redacted', 'password: [REDACTED:x]', { caught: null, keep: '[REDACTED:x]' });
+check('the word password in a sentence', 'reset your password to continue', { caught: null, keep: 'reset your password' });
 
 console.log(`\n  Results: ${passed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

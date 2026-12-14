@@ -1,66 +1,29 @@
 #!/usr/bin/env node
 /**
  * The Clerk — Installer
- * Copies hook scripts to ~/.claude/clerk/scripts/ and registers hooks in settings.json
+ * Installs the scripts as ~/.claude/clerk/versions/<v>/ behind the launcher ~/.claude/clerk/run.js, and registers hooks
  */
 
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const CLERK_DIR = path.join(os.homedir(), '.claude', 'clerk', 'scripts');
-const SETTINGS_FILE = path.join(os.homedir(), '.claude', 'settings.json');
-// Every script the hooks need, including the helpers they require (v1.1 installs were hand-copied: the list
-// here had only the four hooks, so a reinstall from this repo would have dropped redaction).
-const SCRIPTS = ['session-start.js', 'capture.js', 'user-prompt.js', 'session-end.js', 'session-close.js',
-  'common.js', 'rotate.js', 'redact.js', 'search.js', 'secure.js', 'harden.js'];
+const CLERK_HOME = process.env.CLERK_HOME || path.join(os.homedir(), '.claude', 'clerk');
+const SETTINGS_FILE = process.env.CLERK_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
 const SRC_DIR = path.join(__dirname, 'scripts');
+// The script list and the hook registration live in scripts/hooks.js, shared with the auto-updater.
+const { SCRIPTS } = require('./scripts/hooks');
+const VERSION = require('./package.json').version;
 
-function getHooksConfig() {
-  // Use forward slashes for cross-platform compatibility
-  const scriptsPath = CLERK_DIR.replace(/\\/g, '/');
-  return {
-    SessionStart: [{
-      matcher: '',
-      hooks: [{
-        type: 'command',
-        command: `node ${scriptsPath}/session-start.js`,
-        timeout: 15000
-      }]
-    }],
-    UserPromptSubmit: [{
-      matcher: '',
-      hooks: [{
-        type: 'command',
-        command: `node ${scriptsPath}/user-prompt.js`,
-        timeout: 5000
-      }]
-    }],
-    PostToolUse: [{
-      matcher: '',
-      hooks: [{
-        type: 'command',
-        command: `node ${scriptsPath}/capture.js`,
-        timeout: 5000
-      }]
-    }],
-    Stop: [{
-      matcher: '',
-      hooks: [{
-        type: 'command',
-        command: `node ${scriptsPath}/session-end.js`,
-        timeout: 10000
-      }]
-    }],
-    SessionEnd: [{
-      matcher: '',
-      hooks: [{
-        type: 'command',
-        command: `node ${scriptsPath}/session-close.js`,
-        timeout: 10000
-      }]
-    }]
-  };
+/** --update-url <url> --update-pubkey <64 hex> [--channel stable|test]: turn on auto-update (v1.3). */
+function updateArgs(argv) {
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--update-url') o.url = argv[++i];
+    else if (argv[i] === '--update-pubkey') o.pubkey = argv[++i];
+    else if (argv[i] === '--channel') o.channel = argv[++i];
+  }
+  return o;
 }
 
 function install() {
@@ -69,48 +32,35 @@ function install() {
   console.log('  ========================');
   console.log('');
 
-  // 1. Create scripts directory
-  fs.mkdirSync(CLERK_DIR, { recursive: true });
-  console.log(`  [1/4] Created ${CLERK_DIR}`);
-
-  // 2. Copy scripts
-  let copied = 0;
+  // 1-3. Install as versions/<v> behind the stable launcher run.js (scripts/versions.js): self-tested, probed in a
+  //      new process, made active, hooks pointed at run.js. An existing scripts/ folder (v1.2) is never touched, so
+  //      a stop at any point leaves the hooks with a working copy.
+  const files = {};
   for (const script of SCRIPTS) {
     const src = path.join(SRC_DIR, script);
-    const dest = path.join(CLERK_DIR, script);
-    if (!fs.existsSync(src)) {
-      console.log(`  WARNING: ${script} not found in ${SRC_DIR}`);
-      continue;
-    }
-    fs.copyFileSync(src, dest);
-    copied++;
+    if (!fs.existsSync(src)) throw new Error(`${script} not found in ${SRC_DIR}`);
+    files[script] = fs.readFileSync(src);
   }
-  console.log(`  [2/4] Copied ${copied} scripts`);
+  files.VERSION = VERSION + '\n';
+  fs.mkdirSync(CLERK_HOME, { recursive: true });
+  const h = require('./scripts/versions').installVersion(CLERK_HOME, VERSION, files, SETTINGS_FILE);
+  console.log(`  [1/4] Installed v${VERSION}: ${SCRIPTS.length} scripts in ${path.join(CLERK_HOME, 'versions', VERSION)}`);
+  console.log(`  [2/4] Active version v${VERSION} (launcher ${path.join(CLERK_HOME, 'run.js')})`);
+  if (h.hooks !== 'ok') { console.log(`  [3/4] WARNING: hooks NOT registered (${h.error}) — fix settings.json and re-run`); process.exitCode = 2; }
+  else if (h.changed.length) console.log(`  [3/4] Hooks registered/updated in settings.json: ${h.changed.join(', ')}`);
+  else console.log('  [3/4] Hooks already registered in settings.json');
 
-  // 3. Update settings.json
-  let settings = {};
-  if (fs.existsSync(SETTINGS_FILE)) {
-    try {
-      settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
-    } catch {
-      console.log('  WARNING: Could not parse existing settings.json — creating new one');
-      settings = {};
+  // Auto-update (v1.3): only when asked for. Without update.json the Clerk never contacts any server.
+  const up = updateArgs(process.argv.slice(2));
+  if (up.url || up.pubkey) {
+    if (!up.url || !/^https?:\/\//.test(up.url) || !/^[0-9a-f]{64}$/i.test(up.pubkey || '')) {
+      throw new Error('auto-update needs --update-url http(s)://... AND --update-pubkey <64 hex>');
     }
-  }
-
-  // Per EVENT: add the Clerk handler where that event has none. (v1.0 checked once for the whole file, so an
-  // upgrade never added a new event such as SessionEnd.)
-  settings.hooks = settings.hooks || {};
-  const added = [];
-  for (const [event, handlers] of Object.entries(getHooksConfig())) {
-    const list = settings.hooks[event] || (settings.hooks[event] = []);
-    if (!JSON.stringify(list).includes('clerk/scripts/')) { list.push(...handlers); added.push(event); }
-  }
-  if (added.length) {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
-    console.log(`  [3/4] Registered hooks in settings.json: ${added.join(', ')}`);
-  } else {
-    console.log('  [3/4] Hooks already registered in settings.json — updating scripts only');
+    const cfg = { url: up.url.replace(/\/+$/, ''), channel: up.channel || 'stable', pubkey: up.pubkey.toLowerCase() };
+    fs.writeFileSync(path.join(CLERK_HOME, 'update.json'), JSON.stringify(cfg, null, 2) + '\n');
+    console.log(`  [+]   Auto-update ON: channel "${cfg.channel}" from ${cfg.url}`);
+  } else if (fs.existsSync(path.join(CLERK_HOME, 'update.json'))) {
+    console.log('  [+]   Auto-update stays as configured (update.json kept)');
   }
 
   // 4. Keep logs out of git on this machine: the logs are a transcript of everything the agent did, and before
