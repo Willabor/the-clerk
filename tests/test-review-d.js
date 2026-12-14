@@ -283,53 +283,6 @@ test('G15 reverse case, answer side: the reply to a saved prompt does not name t
     assert.ok(!h.ask || !/cobalt/.test(h.ask), "the reply names the EARLIER prompt as its question: " + JSON.stringify(h));
   } finally { db.close(); }
 }, true);
-// Uran, review of 58004385: the index while a prompt is still saved, the correction bounded by the next prompt, and
-// the earlier index generation invalidated by a late write.
-function episodeOf(dir, match) {
-  const ix = require(path.join(S, 'recall-index.js'));
-  const db = new (require('node:sqlite').DatabaseSync)(path.join(dir, ix.INDEX_FILE));
-  try { return db.prepare('SELECT e.ask, e.told FROM hits h LEFT JOIN episodes e ON e.ep = h.ep WHERE hits MATCH ?').get(match); } finally { db.close(); }
-}
-function scenario() {
-  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
-  common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T14:00:00Z', session: 'u', message: 'Count the cobalt umbrellas' });
-  const r = mark(dir, 'rotating', process.pid + '-holdB');
-  process.env.CLERK_APPEND_WAIT_MS = '30';
-  try { common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T14:01:00Z', session: 'u', message: 'Check the orchard peaches' }); }
-  finally { delete process.env.CLERK_APPEND_WAIT_MS; }
-  // B's answer reaches the live log while B itself is still saved (written directly, as a writer behind no rotation would)
-  fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify({ type: 'observation', ts: '2026-12-13T14:01:09Z', session: 'u', tool: 'post_to_chat', summary: 'Nine peaches in crate' }) + '\n');
-  return { dir, common, release: () => fs.unlinkSync(r) };
-}
-test('G16 indexed while prompt B is still saved: A is not given B\'s answer', () => {
-  const { dir, release } = scenario(); const ix = require(path.join(S, 'recall-index.js'));
-  assert.ok(ix.buildIndex(dir).ok);
-  const a = episodeOf(dir, 'cobalt AND umbrellas');
-  assert.ok(a && !/peaches/i.test(a.told || ''), 'A was paired with B\'s answer while B waited: ' + JSON.stringify(a));
-  const h = episodeOf(dir, 'nine AND crate'); assert.ok(h, 'the answer is not searchable'); assert.ok(!/cobalt/.test(h.ask || ''));
-  release();
-}, true);
-test('G17 after B is written late, a later real prompt C pairs normally and B\'s answer never gets C\'s outcome', () => {
-  const { dir, common, release } = scenario(); const ix = require(path.join(S, 'recall-index.js'));
-  assert.ok(ix.buildIndex(dir).ok); release();
-  common.appendRecord(dir, { type: 'user_prompt', ts: '2026-12-13T14:02:00Z', session: 'u', message: 'Find the winter boots' });   // drains B after itself
-  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T14:02:09Z', session: 'u', tool: 'post_to_chat', summary: 'Four boots on rack' });
-  for (const rebuild of [false, true]) {
-    assert.ok(ix.buildIndex(dir, { rebuild }).ok);
-    const h = episodeOf(dir, 'nine AND crate');
-    assert.ok(h && !/boots/i.test(h.told || '') && !/cobalt|boots/i.test(h.ask || ''), (rebuild ? 'rebuild: ' : '') + 'B\'s answer shares a later outcome: ' + JSON.stringify(h));
-    const c = episodeOf(dir, 'winter AND boots');
-    assert.ok(c && /Four boots/.test(c.told || ''), (rebuild ? 'rebuild: ' : '') + 'the real prompt C lost its own answer: ' + JSON.stringify(c));
-    const a = episodeOf(dir, 'cobalt AND umbrellas'); assert.ok(!/peaches|boots/i.test(a.told || ''));
-  }
-}, true);
-test('G18 a saved record written late marks every index generation started before it as stale', () => {
-  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const ix = require(path.join(S, 'recall-index.js'));
-  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T15:00:00Z', session: 'v', summary: 'first' });
-  assert.ok(ix.buildIndex(dir).ok);
-  assert.strictEqual(fs.existsSync(path.join(dir, 'recall.dirty')), false);
-  pendingOf(dir, { type: 'observation', ts: '2026-12-13T15:00:01Z', session: 'v', summary: 'late', clerk_eid: 'e-late' });
-  common.appendRecord(dir, { type: 'observation', ts: '2026-12-13T15:00:02Z', session: 'v', summary: 'next' });
-  const stamp = fs.statSync(path.join(dir, ix.STAMP_FILE)).mtimeMs, dirty = fs.statSync(path.join(dir, 'recall.dirty')).mtimeMs;
-  assert.ok(dirty > stamp, 'the late write did not mark the earlier generation stale');
-}, true);
+
+module.exports = { guardDir, pendingOf, mark };
+require('./test-review-e.js');

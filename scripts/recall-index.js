@@ -21,21 +21,7 @@ const crypto = require('crypto');
 const { redact } = require('./redact');
 
 const INDEX_FILE = 'recall.db';
-const ISOLATE = 'isolate:';                          // a session state: every row alone until its next real prompt
 
-/** Per session, the earliest time of a PROMPT still waiting in the saved queue (pending/, claimed or not). */
-function waitingPrompts(clerkDir) {
-  const out = new Map(); let names;
-  try { names = fs.readdirSync(path.join(clerkDir, 'pending')); } catch { return out; }
-  for (const f of names) {
-    if (!/\.json($|\.)/.test(f)) continue;
-    try {
-      const r = JSON.parse(fs.readFileSync(path.join(clerkDir, 'pending', f), 'utf8'));
-      if (r && r.type === 'user_prompt' && r.session && r.ts && (!out.has(r.session) || r.ts < out.get(r.session))) out.set(r.session, String(r.ts));
-    } catch { /* being written or claimed meanwhile */ }
-  }
-  return out;
-}
 const STAMP_FILE = 'recall.stamp';
 const DIRTY_FILE = 'recall.dirty';                   // touched by common.drainPending after it writes a saved record
 const LOCK_FILE = 'recall.lock';
@@ -146,9 +132,8 @@ function addLines(st, src, lines) {
       // question until its next real prompt. Abstaining is the point: no pairing is better than a wrong one.
       if (r.type === 'user_prompt' && session && r.ts) {
         // Only up to the session's next real prompt: rows after that belong to it (Uran, review of 58004385).
-        const next = st.nextPrompt(session, String(r.ts));
-        st.unpair(src, session, String(r.ts), next);
-        if (!next) { const iso = ISOLATE + r.clerk_eid; st.cur.set(session, iso); st.setState.run(src, session, iso); }
+        st.unpair(src, session, String(r.ts), st.nextPrompt(session, String(r.ts)));
+        st.lateSessions.add(session);
       }
       const dl = docOf(r); if (!dl) continue;
       st.ins.run(dl.text, dl.ts, dl.session, dl.tool, src, src + '#late:' + r.clerk_eid);
@@ -156,14 +141,12 @@ function addLines(st, src, lines) {
     }
     // Rows that may answer a prompt still waiting in the saved queue (or that follow a late prompt with no real prompt
     // after it) are searchable but paired with nothing: each gets an episode of its own (Uran, review of 58004385).
-    if (r.type !== 'user_prompt' && session && ((st.waiting.get(session) && String(r.ts || '') >= st.waiting.get(session))
-        || String(st.cur.get(session) || (st.getState.get(src, session) || {}).ep || '').startsWith(ISOLATE))) {
+    if (r.type !== 'user_prompt' && session && st.doubtful(session, String(r.ts || ''))) {
       const di = docOf(r); if (!di) continue;
       st.ins.run(di.text, di.ts, di.session, di.tool, src, src + '#alone:' + (++st.alone));
       n++; continue;
     }
     if (r.type === 'user_prompt') {
-      if (st.waiting.get(session) && String(r.ts || '') > st.waiting.get(session)) st.waiting.delete(session);   // a real prompt after it ends the doubt
       st.ep++;
       st.cur.set(session, src + '#' + st.ep);
       st.setState.run(src, session, src + '#' + st.ep);
@@ -284,18 +267,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       setTold: db.prepare('INSERT INTO episodes (ep, told, told_ts) VALUES (?, ?, ?) ON CONFLICT(ep) DO UPDATE SET told = excluded.told, told_ts = excluded.told_ts') };
     // A late prompt at time T: pairings of its session made in [T, next real prompt) are withdrawn, and those rows each
     // move to an episode of their own (still searchable, never sharing a later outcome).
-    const END = '\uffff';
-    const unpairQ = db.prepare("UPDATE episodes SET told = NULL, told_ts = NULL WHERE told_ts >= ? AND told_ts < ? AND ep IN (SELECT DISTINCT ep FROM hits WHERE session = ?)");
-    const rowsQ = db.prepare("SELECT rowid FROM hits WHERE session = ? AND ts >= ? AND ts < ? AND tool <> 'USER' AND ep NOT LIKE '%#late:%' AND ep NOT LIKE '%#alone:%'");
-    const moveQ = db.prepare('UPDATE hits SET ep = ? WHERE rowid = ?');
-    const nextQ = db.prepare("SELECT min(ts) t FROM hits WHERE session = ? AND ts > ? AND tool = 'USER' AND ep NOT LIKE '%#late:%'");
-    st.nextPrompt = (session, ts) => (nextQ.get(session, ts) || {}).t || null;
-    st.unpair = (src, session, ts, next) => {
-      unpairQ.run(ts, next || END, session);
-      for (const { rowid } of rowsQ.all(session, ts, next || END)) moveQ.run(src + '#alone:' + (++st.alone), rowid);
-    };
+    const pairing = require('./recall-pairing');
     st.alone = Date.now();                                 // unique per build, also across incremental builds
-    st.waiting = waitingPrompts(clerkDir);
     const live = path.join(clerkDir, 'observations.jsonl');
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
@@ -309,6 +282,10 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         // Skill rows stay: their hits and the skill_files mtimes must change together, and indexSkills (after COMMIT)
         // already re-reads every skill whose file changed (Uran's check on this fix).
         if (rebuild) for (const q of ["DELETE FROM hits WHERE src NOT LIKE 'skill:%'", 'DELETE FROM ep_state', 'DELETE FROM episodes', 'DELETE FROM sources']) db.exec(q);
+        // Pairing state is built fresh INSIDE each attempt: the saved queue, the late prompts already indexed, an empty
+        // session map. A rolled-back attempt leaves nothing behind (Uran, review of 50d2a1b9).
+        pairing.attach(st, db, clerkDir, { CHAT_TOOL, EP_TEXT, readable });
+        if (!st.waitInfo.ok) throw new Rotated('the saved queue changed while it was read');
         for (const a of gen.list) {
           const seen = getSrc.get(a.key);
           if (seen && seen.size === a.size && seen.head === a.file) continue;
@@ -347,7 +324,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
           delSrc('observations.jsonl');                     // the log is gone and no rotation is in flight
         }
         // The publication boundary: the same generation must still be on disk.
-        const moved = rotating(clerkDir) || listing(clerkDir).sig !== gen.sig ||
+        const q = pairing.waitingPrompts(clerkDir);
+        const moved = rotating(clerkDir) || listing(clerkDir).sig !== gen.sig || !q.ok || q.sig !== st.waitInfo.sig ||
           (fd !== null ? !stillSame(live, fd, from, id) : fs.existsSync(live));
         if (moved) throw new Rotated('the logs changed during the build');
         db.exec('COMMIT');
