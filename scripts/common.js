@@ -128,12 +128,12 @@ function loggedIds(clerkDir, since, until) {
  * Two identical events have two ids and are both written.
  */
 function drainPending(clerkDir, logFile, budgetMs = 300, max = 20, opts = {}) {
-  const n = drainPendingOnce(clerkDir, logFile, budgetMs, max, opts);
-  // A record written late makes every index generation started before now stale (recall-index refreshInBackground
-  // compares this time with the stamp's START time). Only a touch: the hook never waits for an index.
-  if (n > 0) { try { fs.writeFileSync(path.join(clerkDir, 'recall.dirty'), String(Date.now()), { mode: 0o600 }); } catch { /* index catches up later */ } }
-  return n;
+  return drainPendingOnce(clerkDir, logFile, budgetMs, max, opts);
 }
+// A record written late makes every index generation started before now stale (recall-index refreshInBackground
+// compares this time with the stamp's START time). Touched right after each append and when an id is found already
+// logged, BEFORE the claim is dropped, so a process cut at any point leaves the mark (Uran, review of 50d2a1b9).
+const markDirty = (clerkDir) => { try { fs.writeFileSync(path.join(clerkDir, 'recall.dirty'), String(Date.now()), { mode: 0o600 }); } catch { /* catches up later */ } };
 function drainPendingOnce(clerkDir, logFile, budgetMs, max, { uncertain = true } = {}) {
   const until = Date.now() + budgetMs;
   const dir = path.join(clerkDir, PENDING);
@@ -154,7 +154,7 @@ function drainPendingOnce(clerkDir, logFile, budgetMs, max, { uncertain = true }
   for (const { f } of fresh) {
     if (done >= max || Date.now() >= until) return n;
     const t = take(f); if (!t) continue; done++;
-    fs.appendFileSync(logFile, t[1], { mode: 0o600 }); n++;
+    fs.appendFileSync(logFile, t[1], { mode: 0o600 }); n++; markDirty(clerkDir);
     drop(t[0]);                                                       // if this fails it becomes uncertain: the id check decides
   }
   if (!uncertain || !unsure.length) return n;
@@ -166,6 +166,7 @@ function drainPendingOnce(clerkDir, logFile, budgetMs, max, { uncertain = true }
     const eid = (/"clerk_eid":"([^"]+)"/.exec(t[1]) || [])[1];
     if (!eid) continue;
     if (!seen.has(eid)) { fs.appendFileSync(logFile, t[1], { mode: 0o600 }); seen.add(eid); n++; }
+    markDirty(clerkDir);                                              // appended now, or by a claimer that died after it
     drop(t[0]);
   }
   return n;
