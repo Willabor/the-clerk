@@ -212,6 +212,11 @@ function stillSame(file, fd, offset, id) {
     return !offset || idOfFd(fd2, offset) === id;
   } catch { return false; } finally { try { fd2 !== undefined && fs.closeSync(fd2); } catch { /* closed */ } }
 }
+/** idOfFd for an archive already in memory: the same windows, so an archive that began as the live log matches. */
+function idOfBuf(buf, offset) {
+  const n = Math.min(offset, HEAD_BYTES), h = (x) => crypto.createHash('sha256').update(x).digest('hex');
+  return offset + ':' + h(buf.subarray(0, n)) + ':' + h(buf.subarray(offset - n, offset));
+}
 class Rotated extends Error {}
 const ROTATE_LOCK = '.rotate.lock';                 // rotate.js holds it from the rename until the archive is final
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -277,16 +282,16 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
     const pairing = require('./recall-pairing');
     st.alone = Date.now();                                 // unique per build, also across incremental builds
     const live = path.join(clerkDir, 'observations.jsonl');
-    // CATCH-UP FIRST, ONE ARCHIVE PER TRANSACTION (v1.3.1, rollout finding on 8fbdfb6): an archive is closed and
-    // never changes, so each one is indexed and committed on its own, checked only against ITSELF (same file, same
-    // size, no rotation in flight). A busy session that keeps writing can no longer roll back hours of archive work:
-    // the first usable snapshot appears while writes continue, and the all-or-nothing publication below is left
-    // with the small live log only. A reader sees each archive whole or not at all. A forced rebuild keeps the old
-    // rule (the whole new generation at once), so it is not used here.
-    if (!rebuild) require('./recall-catchup').catchUpArchives(db, clerkDir, st, pairing, { getSrc, setSrc, delSrc,
-      listing, rotating, Rotated, addLines, idOfFd, pairingDeps: { CHAT_TOOL, EP_TEXT, readable } });
+    // Archives first, ONE PER TRANSACTION, at the start of every attempt from a fresh listing (scripts/recall-catchup.js);
+    // the publication below is then left with the small live log. A forced rebuild keeps the one-generation rule.
+    const cu = { added: 0, sources: 0 }, cuCache = new Map();
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
+      if (!rebuild) {
+        const c = require('./recall-catchup').catchUpArchives(db, clerkDir, st, pairing, { getSrc, setSrc, delSrc, listing, rotating, Rotated,
+          addLines, idOfFd, idOfBuf, cache: cuCache, pairingDeps: { CHAT_TOOL, EP_TEXT, readable } });
+        cu.added += c.added; cu.sources += c.sources;
+      }
       if (rotating(clerkDir)) continue;
       const stats = { ok: true, added: 0, sources: 0 };
       const gen = listing(clerkDir);
@@ -305,7 +310,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         for (const a of gen.list) {
           const seen = getSrc.get(a.key);
           if (seen && seen.size === a.size && seen.head === a.file) continue;
-          let buf = fs.readFileSync(path.join(clerkDir, a.file));
+          let buf; try { buf = fs.readFileSync(path.join(clerkDir, a.file)); } catch (e) { if (e && e.code === 'ENOENT') throw new Rotated('an archive moved'); throw e; }
           if (a.file.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
           delSrc(a.key); st.ep = 0; st.cur = new Map();
           stats.added += addLines(st, a.key, buf.toString('utf8').split('\n'));
@@ -348,6 +353,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
           (fd !== null ? !stillSame(live, fd, from, id) : fs.existsSync(live));
         if (moved) throw new Rotated('the logs changed during the build');
         db.exec('COMMIT');
+        stats.added += cu.added; stats.sources += cu.sources;   // catch-up commits, counted once
         stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
         const sf = path.join(clerkDir, STAMP_FILE);
         fs.writeFileSync(sf, new Date(started).toISOString()); fs.utimesSync(sf, started / 1000, started / 1000);
@@ -357,7 +363,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         if (!(e instanceof Rotated)) throw e;
       } finally { if (fd !== null) fs.closeSync(fd); }
     }
-    return { ok: false, why: 'rotating' };                    // no stamp: the refresh stays due
+    return { ok: false, why: 'rotating', added: cu.added, sources: cu.sources };                    // no stamp: the refresh stays due
   } finally {
     try { db && db.close(); } catch { /* closed */ }
     unlock(clerkDir);

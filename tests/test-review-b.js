@@ -206,19 +206,20 @@ test('B1 taking a version back removes the hook event only the newer version use
   } finally { s.close(); }
 });
 test('B2 after the active folder is lost, the next update keeps the version that REALLY ran as previous', async () => {
-  const h = v12Home(); assert.strictEqual(install(h).status, 0);   // 1.3.0 active
+  const h = v12Home(); assert.strictEqual(install(h).status, 0);   // the package version is active
+  const INSTALLED = require(path.join(__dirname, '..', 'package.json')).version;
   let dir;
   const { s, url } = await server((d) => { dir = d; pub(d, '1.3.1', bundle('1.3.1')); });
   try {
     fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: pubHex }));
     assert.strictEqual((await check(h)).result, 'updated');
-    fs.rmSync(path.join(h.clerk, 'versions', '1.3.1'), { recursive: true, force: true });       // active lost: 1.3.0 runs
-    assert.strictEqual(require(path.join(S, 'versions.js')).runningVersion(h.clerk), '1.3.0');
+    fs.rmSync(path.join(h.clerk, 'versions', '1.3.1'), { recursive: true, force: true });       // active lost: the installed version runs
+    assert.strictEqual(require(path.join(S, 'versions.js')).runningVersion(h.clerk), INSTALLED);
     pub(dir, '1.3.2', bundle('1.3.2'));
     assert.strictEqual((await check(h)).result, 'updated');
     const a = JSON.parse(fs.readFileSync(path.join(h.clerk, 'active.json'), 'utf8'));
-    assert.deepStrictEqual([a.active, a.previous], ['1.3.2', '1.3.0']);
-    assert.ok(fs.existsSync(path.join(h.clerk, 'versions', '1.3.0', '.complete')), 'the working fallback was pruned');
+    assert.deepStrictEqual([a.active, a.previous], ['1.3.2', INSTALLED]);
+    assert.ok(fs.existsSync(path.join(h.clerk, 'versions', INSTALLED, '.complete')), 'the working fallback was pruned');
   } finally { s.close(); }
 });
 

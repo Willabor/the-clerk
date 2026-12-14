@@ -1,5 +1,5 @@
 /**
- * The Clerk v1.3.1 - the index must build on a BUSY log (rollout finding on 8fbdfb6, 2026-12-14).
+ * The Clerk v1.3.3 - the index must build on a BUSY log (rollout finding on 8fbdfb6, 2026-12-14).
  *
  * On a real project (357k records, ~300 MB of archives) the first build takes ~100 s. A live session keeps writing
  * the whole time: the live log grows and recall.dirty is touched. v1.3.0 published everything in ONE transaction and
