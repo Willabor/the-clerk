@@ -13,10 +13,10 @@ const { clerkDirFor, appendRecord } = require('./common');
 // Recall is optional: it runs in a child process that is killed after RECALL_BUDGET_MS, so a busy index or a
 // slow search can never hold the turn (Uran A1). The hook's own timeout (seconds, hooks.js) is the outer limit.
 const RECALL_BUDGET_MS = 1500;
-function recallContext(clerkDir, userMessage) {
+const HOOK_START = Date.now();const HOOK_BUDGET_MS = 4000;   // under the registered 5 s, with room for start-up and the answerfunction recallContext(clerkDir, userMessage) {  // The hint gets only the time this hook has left (Uran, review of a0e6b94f): the append may have waited.  const left = HOOK_BUDGET_MS - (Date.now() - HOOK_START);  const budget = Math.min(Number(process.env.CLERK_RECALL_BUDGET_MS) || RECALL_BUDGET_MS, left);  if (budget < 100) return '';
   const { spawnSync } = require('child_process');
   const r = spawnSync(process.execPath, [path.join(__dirname, 'recall-hint.js')], { input: JSON.stringify({ clerkDir, message: userMessage }),
-    encoding: 'utf8', timeout: Number(process.env.CLERK_RECALL_BUDGET_MS) || RECALL_BUDGET_MS, windowsHide: true, env: { ...process.env, CLERK_OFF: '1' } });
+    encoding: 'utf8', timeout: budget, windowsHide: true, env: { ...process.env, CLERK_OFF: '1' } });
   return r.status === 0 ? String(r.stdout || '') : '';
 }
 

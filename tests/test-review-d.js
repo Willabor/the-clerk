@@ -35,70 +35,156 @@ test('C6 a record another writer adds between the absence check and the first wr
 test('C7 a writer that opened the live log and paused before its write never loses the record to a rotation', () => {
   const dir = path.join(tmp('clerk-c7-'), '.claude', 'clerk'); fs.mkdirSync(dir, { recursive: true });
   const log = path.join(dir, 'observations.jsonl');
-  const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
+  const rotate = require(path.join(S, 'rotate.js'));
   fs.writeFileSync(log, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'observation', n: i, alpha: 1 })).join('\n') + '\n');
-  const all = () => {
-    let t = ''; for (const f of fs.readdirSync(dir)) {
-      const p = path.join(dir, f);
-      if (/^observations.*\.jsonl$/.test(f)) t += fs.readFileSync(p, 'utf8');
-      if (/^observations.*\.jsonl\.gz$/.test(f)) t += require('zlib').gunzipSync(fs.readFileSync(p)).toString('utf8');
-    }
-    return t;
-  };
-  // The writer: holds the append guard the way appendRecord does, opens the file, and pauses (the rotator runs now).
-  const hold = common.withAppendGuard ? (fn) => common.withAppendGuard(dir, fn, 1000) : (fn) => ({ held: true, value: fn() });
-  hold(() => {
-    const fd = fs.openSync(log, 'a');
-    const r = rotate.maybeRotate(dir, 1);   // a real rotation attempt while the writer is between open and write
-    fs.writeSync(fd, JSON.stringify({ type: 'observation', beta: 1 }) + '\n'); fs.closeSync(fd);
-    return r;
-  });
-  assert.ok(all().includes('"beta":1'), 'the paused writer\'s record is in neither the live log nor an archive');
+  // The writer, exactly as appendRecord does it: its own marker first, then open; it pauses; a real rotation runs.
+  fs.mkdirSync(path.join(dir, 'writers'), { recursive: true });
+  const marker = path.join(dir, 'writers', process.pid + '-c7paused'); fs.writeFileSync(marker, String(process.pid));
+  const fd = fs.openSync(log, 'a');
+  rotate.maybeRotate(dir, 1);
+  fs.writeSync(fd, JSON.stringify({ type: 'observation', beta: 1 }) + '\n'); fs.closeSync(fd); fs.unlinkSync(marker);
+  assert.strictEqual(count(dir, '"beta":1'), 1, 'the paused writer\'s record is in neither the live log nor an archive');
   assert.ok(rotate.maybeRotate(dir, 1), 'the deferred rotation runs on the next call');
-  assert.ok(all().includes('"beta":1') && all().includes('"alpha":1'), 'after the rotation both records are kept');
+  assert.strictEqual(count(dir, '"beta":1'), 1); assert.strictEqual(count(dir, '"alpha":1'), 40);
 });
 
-// ---------- the append guard under contention (Uran's acceptance checks for the guard, review of c3eb57f3) ----------
+// ---------- per-process markers under contention (Uran's acceptance checks, reviews of c3eb57f3 and a0e6b94f) ----------
 function guardDir() { const d = path.join(tmp('clerk-g-'), '.claude', 'clerk'); fs.mkdirSync(d, { recursive: true }); return d; }
-const lines = (dir) => {
+function lines(dir) {
   let t = ''; for (const f of fs.readdirSync(dir)) {
     const p = path.join(dir, f);
     if (/^observations.*\.jsonl$/.test(f)) t += fs.readFileSync(p, 'utf8');
     if (/^observations.*\.jsonl\.gz$/.test(f)) t += require('zlib').gunzipSync(fs.readFileSync(p)).toString('utf8');
   }
   return t.split('\n').filter(Boolean);
-};
-const count = (dir, key) => lines(dir).filter((l) => l.includes(key)).length;
-test('G1 a LIVE holder older than any age limit keeps the guard: rotation defers; a timed-out writer saves a pending record; release -> exactly once', () => {
-  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
-  const log = path.join(dir, 'observations.jsonl'); const lock = path.join(dir, '.append.lock');
-  fs.writeFileSync(log, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'observation', n: i, alpha: 1 })).join('\n') + '\n');
-  fs.writeFileSync(lock, process.pid + ':livebutold'); const old = new Date(Date.now() - 60000); fs.utimesSync(lock, old, old);
-  assert.strictEqual(rotate.maybeRotate(dir, 1), false, 'rotation must defer while a live owner holds the guard');
-  assert.ok(fs.existsSync(log) && fs.existsSync(lock), 'the live owner lost its guard or its file');
+}
+function count(dir, key) { return lines(dir).filter((l) => l.includes(key)).length; }
+const bigLog = (dir) => fs.writeFileSync(path.join(dir, 'observations.jsonl'), Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'observation', n: i, alpha: 1 })).join('\n') + '\n');
+const mark = (dir, kind, name) => { fs.mkdirSync(path.join(dir, kind), { recursive: true }); const f = path.join(dir, kind, name); fs.writeFileSync(f, ''); const old = new Date(Date.now() - 60000); fs.utimesSync(f, old, old); return f; };
+const deadPid = () => Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+test('G1 a LIVE writer marker of any age defers rotation; it is never removed by anyone else', () => {
+  const dir = guardDir(); bigLog(dir); const rotate = require(path.join(S, 'rotate.js'));
+  const w = mark(dir, 'writers', process.pid + '-oldbutlive');     // empty file, 60 s old, owner alive
+  assert.strictEqual(rotate.maybeRotate(dir, 1), false, 'rotation must defer while a live writer is mid-append');
+  require(path.join(S, 'common.js')).appendRecord(dir, { type: 'observation', other: 1 });
+  assert.ok(fs.existsSync(w), 'another process\'s live marker was removed');
+  fs.unlinkSync(w);
+  assert.ok(rotate.maybeRotate(dir, 1), 'rotation runs once the writer is done');
+  assert.strictEqual(count(dir, '"other":1'), 1); assert.strictEqual(count(dir, '"alpha":1'), 40);
+});
+test('G2 a writer that times out behind a LIVE rotation saves a pending record; the next writer adds it exactly once', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
+  const r = mark(dir, 'rotating', process.pid + '-stuckrotation');
   process.env.CLERK_APPEND_WAIT_MS = '150';
   try { common.appendRecord(dir, { type: 'observation', gamma: 1 }); } finally { delete process.env.CLERK_APPEND_WAIT_MS; }
-  assert.strictEqual(count(dir, '"gamma":1'), 0, 'a writer that timed out wrote without the guard');
+  assert.strictEqual(count(dir, '"gamma":1'), 0, 'a writer wrote while a live rotation marker existed');
   assert.strictEqual(fs.readdirSync(path.join(dir, 'pending')).filter((f) => f.endsWith('.json')).length, 1, 'no pending record kept');
-  fs.unlinkSync(lock);                                   // the live owner finishes
-  common.appendRecord(dir, { type: 'observation', delta: 1 });
+  assert.ok(fs.existsSync(r), 'the live rotation marker was removed by a writer');
+  fs.unlinkSync(r);
+  common.appendRecord(dir, { type: 'observation', delta: 1 }); common.appendRecord(dir, { type: 'observation', eps: 1 });
   assert.strictEqual(count(dir, '"gamma":1'), 1, 'the pending record was not written exactly once');
-  assert.strictEqual(count(dir, '"delta":1'), 1);
-  assert.ok(rotate.maybeRotate(dir, 1), 'the deferred rotation runs once the guard is free');
-  for (const k of ['"gamma":1', '"delta":1']) assert.strictEqual(count(dir, k), 1, k + ' after the rotation');
-  assert.strictEqual(count(dir, '"alpha":1'), 40);
+  assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'pending')), []);
 });
-test('G2 a guard whose owner process is dead is broken and the append goes through', () => {
-  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
-  const k = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
-  const deadPid = Number(k.stdout.trim()); assert.ok(deadPid > 0);
-  fs.writeFileSync(path.join(dir, '.append.lock'), deadPid + ':crashed');
+test('G3 markers of DEAD owners are removed by name and stop nobody', () => {
+  const dir = guardDir(); bigLog(dir); const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
+  const d1 = deadPid(); const w = mark(dir, 'writers', d1 + '-crashedwriter'); const r = mark(dir, 'rotating', d1 + '-crashedrotation');
   common.appendRecord(dir, { type: 'observation', after: 1 });
-  assert.strictEqual(count(dir, '"after":1'), 1);
-  assert.ok(!fs.existsSync(path.join(dir, '.append.lock')), 'the dead guard (or ours) was left behind');
+  assert.ok(!fs.existsSync(r), 'the dead rotation marker was left'); assert.strictEqual(count(dir, '"after":1'), 1);
+  assert.ok(rotate.maybeRotate(dir, 1), 'a dead writer marker blocked the rotation'); assert.ok(!fs.existsSync(w));
+  assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'writers')), []); assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'rotating')), []);
 });
-test('G3 a holder releases only its own guard', () => {
-  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const lock = path.join(dir, '.append.lock');
-  common.withAppendGuard(dir, () => { fs.writeFileSync(lock, process.pid + ':someone-else'); }, 500);
-  assert.strictEqual(fs.readFileSync(lock, 'utf8'), process.pid + ':someone-else', 'the release removed a guard it did not own');
+test('G4 one rotation at a time: a LIVE rotator marker makes a second rotation defer; a dead one does not', () => {
+  const dir = guardDir(); bigLog(dir); const rotate = require(path.join(S, 'rotate.js'));
+  const live = mark(dir, 'rotators', process.pid + '-otherrotation');
+  assert.strictEqual(rotate.maybeRotate(dir, 1), false, 'two rotations ran at once');
+  fs.unlinkSync(live); mark(dir, 'rotators', deadPid() + '-crashedrotation');
+  assert.ok(rotate.maybeRotate(dir, 1), 'a dead rotator blocked rotation'); assert.strictEqual(count(dir, '"alpha":1'), 40);
+});
+test('G5 a marker folder that cannot be read counts as busy: rotation defers, a writer saves its record as pending', () => {
+  const dir = guardDir(); bigLog(dir); const rotate = require(path.join(S, 'rotate.js')); const common = require(path.join(S, 'common.js'));
+  fs.writeFileSync(path.join(dir, 'writers'), 'not a folder');
+  assert.strictEqual(rotate.maybeRotate(dir, 1), false, 'rotation ran although the writer markers could not be read');
+  fs.unlinkSync(path.join(dir, 'writers'));
+  fs.rmSync(path.join(dir, 'rotating'), { recursive: true, force: true }); fs.writeFileSync(path.join(dir, 'rotating'), 'not a folder');
+  process.env.CLERK_APPEND_WAIT_MS = '60'; const t0 = Date.now();
+  try { common.appendRecord(dir, { type: 'observation', unsure: 1 }); } finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  assert.ok(Date.now() - t0 < 1000, 'the writer did not respect its deadline');
+  assert.strictEqual(count(dir, '"unsure":1'), 0); assert.strictEqual(fs.readdirSync(path.join(dir, 'pending')).filter((f) => f.endsWith('.json')).length, 1);
+});
+function pendingOf(dir, rec, claimPid) {
+  const d = path.join(dir, 'pending'); fs.mkdirSync(d, { recursive: true });
+  const base = `${Date.now()}-${process.pid}-${require('crypto').randomBytes(4).toString('hex')}.json`;
+  const name = claimPid ? `${base}.${claimPid}-deadbeef.claim` : base;
+  fs.writeFileSync(path.join(d, name), JSON.stringify(rec) + '\n'); return name;
+}
+test('G6 saved records: a dead claimer\'s claim is recovered; one already appended is not appended again, also after a rotation', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
+  const d1 = deadPid();
+  pendingOf(dir, { type: 'observation', claimedThenDied: 1, clerk_eid: 'e-claimed' }, d1);          // died right after the claim
+  common.appendRecord(dir, { type: 'observation', tick: 1 });
+  assert.strictEqual(count(dir, '"claimedThenDied":1'), 1, 'a claim left by a dead claimer was not recovered');
+  // died after its append, before removing the claim: the record is in the log already
+  const rec = { type: 'observation', appendedThenDied: 1, clerk_eid: 'e-appended' };
+  fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  pendingOf(dir, rec, d1);
+  bigLog(dir); fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  assert.ok(rotate.maybeRotate(dir, 1), 'rotation between the cut and the retry');
+  common.appendRecord(dir, { type: 'observation', tick: 2 });
+  assert.strictEqual(count(dir, '"appendedThenDied":1'), 1, 'an already-appended saved record was written again');
+  assert.deepStrictEqual(fs.readdirSync(path.join(dir, 'pending')), []);
+});
+test('G7 two identical events are two records; two drains of the same saved record write it once', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
+  const r = mark(dir, 'rotating', process.pid + '-holdwriters');
+  process.env.CLERK_APPEND_WAIT_MS = '30';
+  try { for (let i = 0; i < 2; i++) common.appendRecord(dir, { type: 'observation', same: 1 }); } finally { delete process.env.CLERK_APPEND_WAIT_MS; }
+  fs.unlinkSync(r);
+  const log = path.join(dir, 'observations.jsonl');
+  common.drainPending(dir, log); common.drainPending(dir, log);
+  assert.strictEqual(count(dir, '"same":1'), 2, 'two identical submissions must appear twice, each once');
+});
+test('G8 the prompt hook answers inside its budget while a live rotation holds writers back', () => {
+  const p = tmp('clerk-g8-'); const dir = path.join(p, '.claude', 'clerk'); fs.mkdirSync(dir, { recursive: true });
+  mark(dir, 'rotating', process.pid + '-slowrotation');
+  const t0 = Date.now();
+  const k = spawnSync(process.execPath, [path.join(S, 'user-prompt.js')], { input: JSON.stringify({ session_id: 's', cwd: p, prompt: 'hello there' }),
+    encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: p, CLERK_OFF: '', CLERK_SKILL_DIRS: tmp('clerk-g8-sk-') }, timeout: 5000 });
+  const ms = Date.now() - t0;
+  assert.ok(ms < 4500, 'the hook took ' + ms + ' ms'); assert.match(String(k.stdout), /"continue":true/);
+  assert.strictEqual(fs.readdirSync(path.join(dir, 'pending')).filter((f) => f.endsWith('.json')).length, 1, 'the prompt was not saved');
+});
+test('G9 a writer that cannot publish its marker saves the record instead of writing unguarded or losing it', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js'));
+  fs.writeFileSync(path.join(dir, 'writers'), 'not a folder');
+  common.appendRecord(dir, { type: 'observation', noMarker: 1 });
+  assert.strictEqual(count(dir, '"noMarker":1'), 0, 'written without a marker');
+  fs.unlinkSync(path.join(dir, 'writers'));
+  common.appendRecord(dir, { type: 'observation', later: 1 });
+  assert.strictEqual(count(dir, '"noMarker":1'), 1, 'the saved record was not written exactly once');
+});
+test('G10 eight parallel writers with large records and a rotation in between: every line whole, every record once', async () => {
+  const { spawn } = require('child_process');
+  const dir = guardDir(); const common = path.join(S, 'common.js'); const rot = path.join(S, 'rotate.js');
+  const code = `const c=require(${JSON.stringify(common)}),r=require(${JSON.stringify(rot)});const w=process.argv[1];
+    for(let i=0;i<25;i++){c.appendRecord(${JSON.stringify(dir)},{type:'observation',w,i,pad:'x'.repeat(6000)});if(i%5===0)r.maybeRotate(${JSON.stringify(dir)},40000);}`;
+  await Promise.all(Array.from({ length: 8 }, (_, w) => new Promise((ok, no) => {
+    const k = spawn(process.execPath, ['-e', code, 'w' + w], { stdio: 'ignore' }); k.on('close', (c) => (c === 0 ? ok() : no(new Error('writer exit ' + c))));
+  })));
+  const all = lines(dir);
+  for (const l of all) JSON.parse(l);                                // throws on a torn or mixed line
+  const recs = all.map((l) => JSON.parse(l)).filter((r) => r.w);
+  const keys = new Set(recs.map((r) => r.w + ':' + r.i));
+  assert.strictEqual(recs.length, 200, 'records: ' + recs.length); assert.strictEqual(keys.size, 200);
+  assert.ok(fs.readdirSync(dir).some((f) => /_archive_/.test(f)), 'no rotation happened in this run');
+});
+test('G6b the cut after the append, then a rotation, with the archive stamped exactly at the submission time: once', () => {
+  const dir = guardDir(); const common = require(path.join(S, 'common.js')); const rotate = require(path.join(S, 'rotate.js'));
+  const rec = { type: 'observation', boundary: 1, clerk_eid: 'e-boundary' };
+  const name = pendingOf(dir, rec, deadPid());                       // claimed, appended below, cleanup interrupted
+  const submitted = Number(name.split('-')[0]);
+  bigLog(dir); fs.appendFileSync(path.join(dir, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  assert.ok(rotate.maybeRotate(dir, 1));
+  for (const f of fs.readdirSync(dir)) if (/_archive_/.test(f)) fs.utimesSync(path.join(dir, f), submitted / 1000, submitted / 1000);
+  common.appendRecord(dir, { type: 'observation', tick: 3 });
+  assert.strictEqual(count(dir, '"boundary":1'), 1, 'the record at the time boundary was written again');
 });

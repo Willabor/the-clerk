@@ -96,16 +96,11 @@ function compressFile(plain) {
   return gz;
 }
 
+// One rotation (or compression) at a time, by per-process markers (common.js): a second one defers. No shared lock
+// file, so nothing has to be broken by age and nobody can remove a live rotator's marker.
 function withLock(clerkDir, fn) {
-  const lock = path.join(clerkDir, '.rotate.lock');
-  let fd;
-  try { fd = fs.openSync(lock, 'wx'); }
-  catch {
-    try { if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock); } catch { /* gone */ }
-    return false;   // someone else is rotating; the next call retries
-  }
-  try { return fn(); }
-  finally { try { fs.closeSync(fd); fs.unlinkSync(lock); } catch { /* best effort */ } }
+  const r = require('./common').asOnlyRotator(clerkDir, fn);
+  return r.ran ? r.value : false;
 }
 
 /** Rotate observations.jsonl when it passes the limit. Returns the new archive path, or false. */
@@ -120,11 +115,11 @@ function maybeRotate(clerkDir, maxBytes = MAX_SIZE_BYTES) {
       archive = path.join(clerkDir, `observations_archive_${date}${n ? '_' + n : ''}.jsonl`);
       n++;
     } while (fs.existsSync(archive) || fs.existsSync(archive + '.gz'));
-    // The rename waits for any append in progress and blocks new ones for that instant only; if a writer holds the
-    // guard longer, rotation defers to the next call (settle and compression stay outside the guard).
+    // The rename runs only when no live writer is between its check and its close (common.js); otherwise rotation
+    // defers to the next call. Settle, summary and compression stay outside.
     let moved = false;
-    const g = require('./common').withAppendGuard(clerkDir, () => { try { fs.renameSync(logFile, archive); moved = true; } catch { /* busy on Windows */ } }, 200);
-    if (!g.held || !moved) return false;   // retry next call
+    const g = require('./common').whenNoWriters(clerkDir, () => { try { fs.renameSync(logFile, archive); moved = true; } catch { /* busy on Windows */ } });
+    if (!g.ran || !moved) return false;   // a live writer is mid-append (or busy on Windows): retry next call
     settle(archive);
     const records = parseLines(fs.readFileSync(archive, 'utf-8'));
     // The summary append creates the new live file itself: a capture may already have created it after the rename,

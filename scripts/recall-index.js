@@ -187,7 +187,8 @@ const ROTATE_LOCK = '.rotate.lock';                 // rotate.js holds it from t
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 /** A rotation in flight (its lock, unless stale like rotate.js treats it). The builder only LOOKS; it never takes it. */
 function rotating(clerkDir) {
-  try { return Date.now() - fs.statSync(path.join(clerkDir, ROTATE_LOCK)).mtimeMs <= LOCK_STALE_MS; } catch { return false; }
+  if (require('./common').rotationInFlight(clerkDir)) return true;      // v1.3: rotator markers (common.js)
+  try { return Date.now() - fs.statSync(path.join(clerkDir, ROTATE_LOCK)).mtimeMs <= LOCK_STALE_MS; } catch { return false; }   // an older version's lock
 }
 /**
  * The archives on disk, one source per archive: `x.jsonl` and `x.jsonl.gz` are the SAME records (rotate.js writes the

@@ -31,55 +31,112 @@ function isOff(clerkDir) {
   return process.env.CLERK_OFF === '1' || fs.existsSync(path.join(clerkDir, 'DISABLED'));
 }
 
-// ONE short guard shared by every append to the live log and by the rotator's rename (Uran, review of c3eb57f3): a
-// writer that opened the old file and paused could otherwise write after the rotation renamed, compressed and
-// unlinked it, and the record would be lost. Each holder keeps it for one append (plus the pending drain) or one
-// rename; nobody takes it while holding it. The guard names its owner (pid + a random token). It is broken ONLY when
-// that owner process is gone - never by age, because a stopped writer can still hold the file open - and a holder
-// releases only its own guard. A writer that cannot get it in time never writes unguarded: it saves the record as a
-// unique pending file, and the next guarded append writes it into the log.
-const GUARD = '.append.lock';
-const PENDING = 'pending';
+// No record may vanish from the live log (Uran, reviews of c3eb57f3 and a0e6b94f). The only party that can lose a
+// record is the rotation: it renames the live file away and later compresses and unlinks it, so a writer that opened
+// the old file and paused would write into a file that is gone. Writers do not need to exclude EACH OTHER (appends are
+// atomic), so there is no shared lock to break and nobody ever removes another live process's file:
+//   - every writer publishes its OWN marker writers/<pid>-<rand> BEFORE it checks for a rotation, and removes it after
+//     its close;
+//   - the rotation publishes its OWN marker rotating/<pid>-<rand> BEFORE it checks for writers; if any writer marker
+//     belongs to a live (or unreadable) owner it removes its own marker and defers to the next call;
+//   - a writer that sees a live rotation marker waits; if it cannot write in time it saves a unique pending record that
+//     the next writer claims (by rename, so exactly one) and appends.
+// Both sides create first and look second, so either the writer sees the rotation or the rotation sees the writer.
+// A marker whose owner process is gone is removed by name; a unique name can never belong to a successor.
+const WRITERS = 'writers', ROTATING = 'rotating', ROTATORS = 'rotators', PENDING = 'pending';
+const crypto = require('crypto');
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-const readOwner = (lock) => { try { return fs.readFileSync(lock, 'utf8'); } catch { return null; } };
-function withAppendGuard(clerkDir, fn, waitMs) {
-  const lock = path.join(clerkDir, GUARD);
-  const me = process.pid + ':' + require('crypto').randomBytes(8).toString('hex');
-  const until = Date.now() + waitMs;
-  for (;;) {
-    let fd;
-    try { fd = fs.openSync(lock, 'wx', 0o600); fs.writeSync(fd, me); fs.closeSync(fd); } catch (e) {
-      if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } }
-      if (e.code !== 'EEXIST') return { held: false, why: e.code };
-      const owner = readOwner(lock);
-      const pid = owner === null ? NaN : Number(owner.split(':')[0]);
-      // An owner that is gone (or a guard with no readable owner, written by a crash between create and write) is
-      // broken - but only if the file still names that same owner when we remove it.
-      if (owner !== null && (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) && readOwner(lock) === owner) {
-        try { fs.unlinkSync(lock); } catch { /* raced */ }
-        continue;
-      }
-      if (Date.now() >= until) return { held: false, why: 'busy' };
-      nap(3); continue;
-    }
-    try { return { held: true, value: fn() }; }
-    finally { if (readOwner(lock) === me) { try { fs.unlinkSync(lock); } catch { /* gone */ } } }
+const markerName = () => `${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+const pidOf = (name) => Number(String(name).split('-')[0]);
+function publish(clerkDir, kind) {
+  const d = path.join(clerkDir, kind); fs.mkdirSync(d, { recursive: true });
+  const f = path.join(d, markerName()); fs.writeFileSync(f, String(process.pid), { flag: 'wx', mode: 0o600 });
+  return f;
+}
+const drop = (f) => { try { fs.unlinkSync(f); } catch { /* gone, or not ours to fix now */ } };
+/**
+ * How many markers of `kind` (other than `mine`) belong to a live owner. A dead owner's marker is removed by its
+ * unique name; one whose name has no pid counts as live; a folder that cannot be read counts as live (defer).
+ */
+function liveMarkers(clerkDir, kind, mine) {
+  const d = path.join(clerkDir, kind); let names;
+  try { names = fs.readdirSync(d); } catch (e) { return e.code === 'ENOENT' ? 0 : Infinity; }
+  let n = 0;
+  for (const name of names) {
+    const f = path.join(d, name); if (f === mine) continue;
+    const pid = pidOf(name);
+    if (Number.isInteger(pid) && pid > 0 && !alive(pid)) { drop(f); continue; }
+    n++;
   }
+  return n;
+}
+/**
+ * Run fn only if no OTHER live process holds a `others` marker (publish first, look second); look again for up to
+ * waitMs while our own marker stands (new writers wait behind it, so a busy log still gets its rotation). Else
+ * { ran: false }.
+ */
+function exclusive(clerkDir, kind, others, fn, waitMs = 0) {
+  let mine; try { mine = publish(clerkDir, kind); } catch { return { ran: false }; }
+  const until = Date.now() + waitMs;
+  try {
+    while (liveMarkers(clerkDir, others, others === kind ? mine : null)) {
+      if (Date.now() >= until) return { ran: false };
+      nap(2);
+    }
+    return { ran: true, value: fn() };
+  } finally { drop(mine); }
+}
+/** The rotation side: run fn (the rename) only when no live writer is between its check and its close. */
+const whenNoWriters = (clerkDir, fn) => exclusive(clerkDir, ROTATING, WRITERS, fn, 200);
+/** One rotation (or archive compression) at a time; a second one defers. */
+const asOnlyRotator = (clerkDir, fn) => exclusive(clerkDir, ROTATORS, ROTATORS, fn);
+const rotationInFlight = (clerkDir) => liveMarkers(clerkDir, ROTATORS, null) > 0;
+
+/**
+ * Is the event id already in the log? Checks the live file and the archives written since `since` (ms). Returns
+ * true, false, or null when it cannot tell (a read failed) - then the caller keeps the saved record for later.
+ */
+function logged(clerkDir, eid, since) {
+  const needle = `"clerk_eid":"${eid}"`;
+  let names; try { names = fs.readdirSync(clerkDir); } catch { return null; }
+  for (const f of names) {
+    if (!/^observations(_archive_.*)?\.jsonl(\.gz)?$/.test(f)) continue;
+    const p = path.join(clerkDir, f);
+    try {
+      if (f !== 'observations.jsonl' && fs.statSync(p).mtimeMs < since - 1000) continue;
+      let buf = fs.readFileSync(p); if (f.endsWith('.gz')) buf = require('zlib').gunzipSync(buf);
+      if (buf.includes(needle)) return true;
+    } catch (e) { if (e.code !== 'ENOENT') return null; }    // gone = compressed meanwhile (its .gz is listed too)
+  }
+  return false;
 }
 
-/** Write any records saved by writers that could not get the guard. Call only while holding the guard. */
-function drainPending(clerkDir, logFile) {
+/**
+ * Write saved records into the log, each exactly once. Call only with a writer marker published (no rotation can
+ * rename meanwhile). A record is claimed by renaming it to a name with the claimer's pid (one claimer); a claim whose
+ * owner died is claimed again. Before appending, the record's event id is looked for in the log, so a claimer that
+ * died after its append (or could not remove the claim) never causes a second copy. Two identical events have two ids.
+ */
+function drainPending(clerkDir, logFile, max = 20) {
   const dir = path.join(clerkDir, PENDING);
-  let names; try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return 0; }
-  let n = 0;
+  let names; try { names = fs.readdirSync(dir).sort(); } catch { return 0; }
+  let n = 0, tried = 0;
   for (const f of names) {
-    const p = path.join(dir, f);
-    let line; try { line = fs.readFileSync(p, 'utf8'); } catch { continue; }
-    if (!line.endsWith('\n')) continue;                       // still being written by its owner
-    fs.appendFileSync(logFile, line, { mode: 0o600 });
-    try { fs.unlinkSync(p); } catch { /* another drain took it after the append: impossible under the guard */ }
-    n++;
+    if (tried >= max) break;                                          // bounded work per hook; the rest stay saved
+    const m = /^(\d+)-[0-9a-f-]+?\.json(?:\.(\d+)-[0-9a-f]+\.claim)?$/.exec(f);
+    if (!m) continue;
+    if (m[2] && alive(Number(m[2]))) continue;                       // a live claimer is on it
+    const base = f.replace(/\.json\..*\.claim$/, '.json');
+    const claimed = path.join(dir, `${base}.${markerName()}.claim`);
+    try { fs.renameSync(path.join(dir, f), claimed); } catch { continue; }   // someone else got it
+    tried++;
+    let line; try { line = fs.readFileSync(claimed, 'utf8'); } catch { continue; }   // kept: reclaimed after we exit
+    const eid = (/"clerk_eid":"([^"]+)"/.exec(line) || [])[1];
+    const seen = eid ? logged(clerkDir, eid, Number(m[1])) : null;
+    if (seen === null) continue;                                      // cannot tell: keep it, never risk a loss
+    if (!seen) { fs.appendFileSync(logFile, line, { mode: 0o600 }); n++; }
+    drop(claimed);                                                    // if this fails, the id check stops a 2nd copy
   }
   return n;
 }
@@ -90,18 +147,28 @@ function appendRecord(clerkDir, record) {
   const logFile = path.join(clerkDir, 'observations.jsonl');
   // Append creates the file itself (mode 0600). Never "if absent, write empty": another writer's record can land
   // between that check and the truncating write and be lost (Uran, review of c3eb57f3).
-  const line = JSON.stringify(record) + '\n';
-  const waitMs = Number(process.env.CLERK_APPEND_WAIT_MS) || 4000;
-  const g = withAppendGuard(clerkDir, () => { drainPending(clerkDir, logFile); fs.appendFileSync(logFile, line, { mode: 0o600 }); }, waitMs);
-  if (g.held) return logFile;
-  // No unguarded write: keep the record as a unique pending file (written whole, then renamed into place).
-  const dir = path.join(clerkDir, PENDING); fs.mkdirSync(dir, { recursive: true });
-  const name = `${Date.now()}-${process.pid}-${require('crypto').randomBytes(6).toString('hex')}`;
-  fs.writeFileSync(path.join(dir, name + '.tmp'), line, { mode: 0o600 });
-  fs.renameSync(path.join(dir, name + '.tmp'), path.join(dir, name + '.json'));
+  const until = Date.now() + (Number(process.env.CLERK_APPEND_WAIT_MS) || 1500);
+  // Never an unguarded write: save the record with its own event id (written whole, then renamed in).
+  const save = () => {
+    const dir = path.join(clerkDir, PENDING); fs.mkdirSync(dir, { recursive: true });
+    const name = path.join(dir, `${Date.now()}-${markerName()}`);
+    fs.writeFileSync(name + '.tmp', JSON.stringify({ ...record, clerk_eid: markerName() }) + '\n', { mode: 0o600 });
+    fs.renameSync(name + '.tmp', name + '.json');
+    return logFile;
+  };
+  let mine;
+  try { mine = publish(clerkDir, WRITERS); } catch { return save(); }   // cannot announce the write: save it instead
+  try {
+    while (liveMarkers(clerkDir, ROTATING, null)) {
+      if (Date.now() >= until) return save();
+      nap(3);
+    }
+    drainPending(clerkDir, logFile);
+    fs.appendFileSync(logFile, JSON.stringify(record) + '\n', { mode: 0o600 });
+  } finally { drop(mine); }
   return logFile;
 }
 
 const OK = JSON.stringify({ continue: true, suppressOutput: true });
 
-module.exports = { projectDir, clerkDirFor, isOff, appendRecord, withAppendGuard, drainPending, OK };
+module.exports = { projectDir, clerkDirFor, isOff, appendRecord, whenNoWriters, asOnlyRotator, rotationInFlight, drainPending, liveMarkers, OK };
