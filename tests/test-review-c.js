@@ -219,3 +219,45 @@ test('C2 upgrade from a 34fc595c marker (bare time), stopped after the new launc
     assert.strictEqual(n, 1, 'the prompt was not logged exactly once');
   } finally { s.close(); }
 });
+
+// ---------- direct pins for each guard of the third round (each layer alone) ----------
+test('C1 a crash left x.jsonl AND x.jsonl.gz (compress stopped before removing the plain file): records once', () => {
+  const g = gen(); g.build();
+  const zlib = require('zlib');
+  const arch = path.join(g.dir, 'observations_archive_20250718.jsonl');
+  fs.renameSync(g.file, arch); fs.writeFileSync(arch + '.gz', zlib.gzipSync(fs.readFileSync(arch)));
+  fs.writeFileSync(g.file, ask('cobalt shelves west', 'two') + tell('cobalt count 13', 'two'));
+  g.build(); assert.deepStrictEqual(g.day1(), ONCE);
+  fs.unlinkSync(arch); g.build(); assert.deepStrictEqual(g.day1(), ONCE, 'after the plain file went');
+}, true);
+test('C1 the live log deleted (no rotation): its rows leave the index', () => {
+  const g = gen(); g.build();
+  fs.unlinkSync(g.file); g.build();
+  assert.deepStrictEqual(g.day1(), []);
+}, true);
+test('C3 ensureHooks refuses a hooks array and a non-list event, and leaves the file byte-identical', () => {
+  const h = require(path.join(S, 'hooks.js')); const home = tmp('clerk-c3-');
+  for (const bad of [{ hooks: [], otherSetting: 17 }, { hooks: { UserPromptSubmit: { x: 1 } }, otherSetting: 17 }]) {
+    const f = path.join(home, 'settings.json'); const text = JSON.stringify(bad, null, 2); fs.writeFileSync(f, text);
+    assert.strictEqual(h.ensureHooks(f, home), null, JSON.stringify(bad));
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), text);
+  }
+});
+test('C3 an event with an empty list that holds no Clerk handler stays as it is', () => {
+  const h = B.v12Home();
+  const s = JSON.parse(fs.readFileSync(h.settings, 'utf8')); s.hooks.Extra = []; fs.writeFileSync(h.settings, JSON.stringify(s, null, 2));
+  assert.strictEqual(B.install(h).status, 0);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(h.settings, 'utf8')).hooks.Extra, []);
+});
+test('C2 a hooks.js that reports success but writes nothing: no receipt, hooks pending', async () => {
+  const h = B.v12Home(); assert.strictEqual(B.install(h).status, 0);
+  const liar = (x) => B.sixth(x).replace('const changed = ensureHooks(a[1], a[2]);', 'const changed = [];');
+  const { s, url } = await B.server((d) => B.pub(d, '1.3.1', B.bundle('1.3.1', { 'hooks.js': liar })));
+  try {
+    fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: B.pubHex }));
+    const r = await B.check(h);
+    assert.strictEqual(r.result, 'updated-hooks-pending', JSON.stringify(r));
+    const rc = JSON.parse(fs.readFileSync(path.join(h.clerk, 'hooks-registered.json'), 'utf8'));
+    assert.notStrictEqual(rc.version, '1.3.1', 'a receipt names the version whose hooks are not on disk');
+  } finally { s.close(); }
+});
