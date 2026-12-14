@@ -261,3 +261,55 @@ test('C2 a hooks.js that reports success but writes nothing: no receipt, hooks p
     assert.notStrictEqual(rc.version, '1.3.1', 'a receipt names the version whose hooks are not on disk');
   } finally { s.close(); }
 });
+
+test('C4 a signed bundle whose VERSION file is blank or differs from its manifest is refused before staging; nothing changes', async () => {
+  const crypto = require('crypto');
+  const h = B.v12Home(); assert.strictEqual(B.install(h).status, 0);
+  const snap = () => ['active.json', 'hooks-registered.json'].map((f) => { try { return fs.readFileSync(path.join(h.clerk, f), 'utf8'); } catch { return null; } })
+    .concat(fs.readFileSync(h.settings, 'utf8'));
+  for (const bad of ['1.3.0\n', '\n']) {
+    const j = JSON.parse(B.bundle('1.3.1').toString('utf8')); const v = Buffer.from(bad);
+    j.files.VERSION = { sha256: crypto.createHash('sha256').update(v).digest('hex'), b64: v.toString('base64') };
+    const before = snap();
+    const { s, url } = await B.server((d) => B.pub(d, '1.3.1', Buffer.from(JSON.stringify(j))));
+    try {
+      fs.writeFileSync(path.join(h.clerk, 'update.json'), JSON.stringify({ url, channel: 'stable', pubkey: B.pubHex }));
+      const r = await B.check(h);
+      assert.strictEqual(r.result, 'failed', JSON.stringify(r)); assert.match(r.error, /VERSION file says/);
+      assert.deepStrictEqual(snap(), before, 'active copy, receipt or settings changed for ' + JSON.stringify(bad));
+      assert.ok(!fs.existsSync(path.join(h.clerk, 'versions', '1.3.1')), 'a folder was staged for the refused bundle');
+    } finally { s.close(); }
+  }
+});
+
+test('C5 --rebuild while a rotation is in flight keeps the old snapshot readable during the wait and after it gives up', async () => {
+  const { spawn } = require('child_process');
+  const g = gen(); g.build(); const before = g.day1();
+  assert.strictEqual(before.length, 1);
+  fs.writeFileSync(path.join(g.dir, '.rotate.lock'), String(process.pid));
+  const k = spawn(process.execPath, [path.join(S, 'recall.js'), '--rebuild', '--dir', g.dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = ''; k.stdout.on('data', (d) => { out += d; }); k.stderr.on('data', (d) => { out += d; });
+  const exited = new Promise((ok) => k.on('close', ok));
+  await new Promise((ok) => setTimeout(ok, 1500));
+  assert.deepStrictEqual(g.day1(), before, 'the index was empty while --rebuild waited');
+  const code = await exited;
+  assert.strictEqual(code, 0, out); assert.match(out, /rotating/);
+  assert.deepStrictEqual(g.day1(), before, 'the index was empty after --rebuild gave up');
+  fs.unlinkSync(path.join(g.dir, '.rotate.lock'));
+  g.build({ rebuild: true }); assert.deepStrictEqual(g.day1(), before, 'a settled rebuild');
+}, true);
+
+test('C5b --rebuild keeps an unchanged skill searchable (skill hits and skill_files stay together)', () => {
+  const sk = tmp('clerk-c5b-skills-'); fs.mkdirSync(path.join(sk, 'zeta-skill'));
+  fs.writeFileSync(path.join(sk, 'zeta-skill', 'SKILL.md'), '---\nname: zeta-skill\ndescription: quasar ledger folding\n---\nbody\n');
+  const old = process.env.CLERK_SKILL_DIRS; process.env.CLERK_SKILL_DIRS = sk;
+  try {
+    const g = gen(); g.build();
+    const { INDEX_FILE } = require(path.join(S, 'recall-index.js'));
+    const skills = () => { const db = new (require('node:sqlite').DatabaseSync)(path.join(g.dir, INDEX_FILE || 'recall.db'));
+      try { return db.prepare("SELECT count(*) n FROM hits WHERE tool = 'SKILL' AND hits MATCH 'quasar'").get().n; } finally { db.close(); } };
+    assert.strictEqual(skills(), 1, 'the skill is indexed');
+    g.build({ rebuild: true }); assert.strictEqual(skills(), 1, 'after the first rebuild');
+    g.build({ rebuild: true }); assert.strictEqual(skills(), 1, 'after a second rebuild');
+  } finally { if (old === undefined) delete process.env.CLERK_SKILL_DIRS; else process.env.CLERK_SKILL_DIRS = old; }
+}, true);

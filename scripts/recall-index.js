@@ -215,8 +215,14 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
   if (!lock(clerkDir)) return { ok: false, why: 'locked' };
   let db;
   try {
-    if (rebuild) for (const f of [INDEX_FILE, INDEX_FILE + '-wal', INDEX_FILE + '-shm']) { try { fs.unlinkSync(path.join(clerkDir, f)); } catch { /* none */ } }
-    db = openWriter(clerkDir);
+    // --rebuild never deletes the index first (Uran, review of c3332731): the tables are emptied INSIDE the publication
+    // transaction below, so readers keep the old snapshot until the new one commits, and a rollback keeps it. Only an
+    // index that cannot be opened at all is removed, because then there is no snapshot to keep.
+    try { db = openWriter(clerkDir); } catch (e) {
+      if (!rebuild) throw e;
+      for (const f of [INDEX_FILE, INDEX_FILE + '-wal', INDEX_FILE + '-shm']) { try { fs.unlinkSync(path.join(clerkDir, f)); } catch { /* none */ } }
+      db = openWriter(clerkDir);
+    }
     const getSrc = db.prepare('SELECT size, offset, ep, head FROM sources WHERE name = ?');
     const setSrc = db.prepare('INSERT OR REPLACE INTO sources (name, size, offset, ep, head) VALUES (?, ?, ?, ?, ?)');
     const del = ['DELETE FROM hits WHERE src = ?', 'DELETE FROM ep_state WHERE src = ?'].map((q) => db.prepare(q));
@@ -239,6 +245,9 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
       try { fd = fs.openSync(live, 'r'); } catch { /* no live log now */ }
       db.exec('BEGIN');
       try {
+        // Skill rows stay: their hits and the skill_files mtimes must change together, and indexSkills (after COMMIT)
+        // already re-reads every skill whose file changed (Uran's check on this fix).
+        if (rebuild) for (const q of ["DELETE FROM hits WHERE src NOT LIKE 'skill:%'", 'DELETE FROM ep_state', 'DELETE FROM episodes', 'DELETE FROM sources']) db.exec(q);
         for (const a of gen.list) {
           const seen = getSrc.get(a.key);
           if (seen && seen.size === a.size && seen.head === a.file) continue;

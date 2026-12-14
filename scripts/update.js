@@ -95,6 +95,10 @@ function verifyBundle(bytes, sigHex, pubHex, wantVersion) {
   }
   const { SCRIPTS } = require(path.join(__dirname, 'hooks'));   // the RUNNING version's idea of a complete install
   for (const need of ['VERSION', 'selftest.js', 'hooks.js', 'update.js', 'run.js', 'versions.js']) if (!files[need]) throw new Error('bundle lacks ' + need);
+  // The VERSION file names the install folder, the receipt and the rollback; it must be the signed manifest's version.
+  // A blank or different one is refused before anything is staged (Uran, review of c3332731).
+  const fileVersion = files.VERSION.toString('utf8').trim();
+  if (fileVersion !== b.version) throw new Error(`bundle VERSION file says ${JSON.stringify(fileVersion)}, the manifest says ${b.version}`);
   if (Object.keys(files).filter((f) => f.endsWith('.js')).length < Math.min(SCRIPTS.length, 10)) throw new Error('bundle is incomplete');
   return { version: b.version, files };
 }
