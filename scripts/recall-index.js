@@ -277,6 +277,14 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
     const pairing = require('./recall-pairing');
     st.alone = Date.now();                                 // unique per build, also across incremental builds
     const live = path.join(clerkDir, 'observations.jsonl');
+    // CATCH-UP FIRST, ONE ARCHIVE PER TRANSACTION (v1.3.1, rollout finding on 8fbdfb6): an archive is closed and
+    // never changes, so each one is indexed and committed on its own, checked only against ITSELF (same file, same
+    // size, no rotation in flight). A busy session that keeps writing can no longer roll back hours of archive work:
+    // the first usable snapshot appears while writes continue, and the all-or-nothing publication below is left
+    // with the small live log only. A reader sees each archive whole or not at all. A forced rebuild keeps the old
+    // rule (the whole new generation at once), so it is not used here.
+    if (!rebuild) require('./recall-catchup').catchUpArchives(db, clerkDir, st, pairing, { getSrc, setSrc, delSrc,
+      listing, rotating, Rotated, addLines, idOfFd, pairingDeps: { CHAT_TOOL, EP_TEXT, readable } });
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
       if (rotating(clerkDir)) continue;

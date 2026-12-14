@@ -27,7 +27,7 @@
   "scripts": {
     "install-clerk": "node install.js",
     "uninstall-clerk": "node uninstall.js",
-    "test": "node tests/test.js && node tests/test-redact.js && node tests/test-v12.js && node tests/test-v13.js && node tests/test-update.js && node tests/test-review-03263ccf.js",
+    "test": "node tests/test.js && node tests/test-redact.js && node tests/test-v12.js && node tests/test-v13.js && node tests/test-update.js && node tests/test-review-03263ccf.js && node tests/test-busy-build.js",
     "search": "node scripts/search.js",
     "harden": "node scripts/harden.js"
   },
