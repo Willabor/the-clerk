@@ -16,7 +16,12 @@ const output = call(built, 'tools/build-release.js');
 const bundle = JSON.parse(fs.readFileSync(output.split('\n')[0]));
 console.log(JSON.stringify({ kind: 'bundle', version: bundle.version, inside: Buffer.from(bundle.files.VERSION.b64, 'base64').toString().trim(), includesCatchup: !!bundle.files['recall-catchup.js'] }));
 function install(name, slot, src) {
-  const home = p.join(tmp, slot, 'clerk'), env = { CLERK_HOME: home, CLERK_SETTINGS: p.join(tmp, slot, 'settings.json') };
+  // Every child gets a disposable HOME and an isolated Git config (Uran P2 on 31f5b1eb): install.js edits the user's Git
+  // ignore file, and a test must never touch the caller's home.
+  const userHome = p.join(tmp, slot, 'home'); fs.mkdirSync(userHome, { recursive: true });
+  const gitcfg = p.join(userHome, '.gitconfig'); if (!fs.existsSync(gitcfg)) fs.writeFileSync(gitcfg, '');
+  const home = p.join(tmp, slot, 'clerk'), env = { CLERK_HOME: home, CLERK_SETTINGS: p.join(tmp, slot, 'settings.json'),
+    HOME: userHome, USERPROFILE: userHome, XDG_CONFIG_HOME: p.join(userHome, '.config'), GIT_CONFIG_GLOBAL: gitcfg, GIT_CONFIG_NOSYSTEM: '1' };
   const message = call(src, 'install.js', env).split('\n').find((s) => s.includes('[1/4]')).trim();
   const active = JSON.parse(fs.readFileSync(p.join(home, 'active.json'))).active;
   const dir = p.join(home, 'versions', active);

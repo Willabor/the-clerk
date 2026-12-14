@@ -12,7 +12,10 @@
 //     archive alone would pair replies the late prompt claims. So every late prompt on disk that the index does not
 //     hold yet is read first and treated like a prompt still waiting in the saved queue: those replies stay
 //     searchable but alone, exactly what the base publishes once it has read everything. Before COMMIT the queue must
-//     be unchanged and the live log must have gained no late prompt; else the attempt starts again.
+//     be unchanged and the live log must have gained no late prompt; else the attempt starts again. Only boundaries
+//     that can change THIS archive count (Uran P2 on 31f5b1eb): a prompt of a session the archive holds, at or before
+//     the archive's latest time in that session. Saved observations, and prompts of other sessions or later times,
+//     cannot pair or unpair any of its rows, so they no longer void the commit. An unreadable queue stays conservative.
 //  2. No record twice, none lost. After a rotation the newest archive begins with the live log the index already
 //     holds. That archive is proven to own the indexed prefix (same fingerprint at the indexed offset) and replaces
 //     the live rows in the SAME transaction. An archive that does not own it holds none of those rows.
@@ -61,7 +64,13 @@ function readLive(clerkDir, from) {
 function catchUpArchives(db, clerkDir, st, pairing, d) {
   const { getSrc, setSrc, delSrc, listing, rotating, Rotated, addLines, idOfFd, idOfBuf, pairingDeps } = d;
   const cache = d.cache || new Map();                    // late prompts per archive file:size (archives never change)
-  const out = { added: 0, sources: 0 };
+  const counts = d.counts || new Map();                  // committed rows per archive key (buildIndex counts once)
+  // The prompts that can change this archive's pairings: its sessions, at or before its latest time there.
+  const relevant = (span, map) => {
+    const out = [];
+    for (const [session, times] of map) { const end = span.get(session); if (end !== undefined) for (const t of times) if (t <= end) out.push(session + '\n' + t); }
+    return out.sort().join('\u0000');
+  };
   const liveIndexed = (seen) => {                        // the indexed live prefix is still in the live log
     if (!seen || !seen.offset) return true;
     let fd; try { fd = fs.openSync(path.join(clerkDir, LIVE), 'r'); } catch { return false; }
@@ -83,19 +92,21 @@ function catchUpArchives(db, clerkDir, st, pairing, d) {
       const owner = owns(buf, seenLive);
       if (owner && liveIndexed(seenLive)) throw new Rotated('the indexed live prefix is in the live log AND in an archive');
       if (owner) delSrc(LIVE);                           // the prefix moves to its archive in this same commit
-      delSrc(a.key); st.ep = 0; st.cur = new Map();
+      delSrc(a.key); st.ep = 0; st.cur = new Map(); st.span = new Map();
       const n = addLines(st, a.key, buf.toString('utf8').split('\n'));
+      const span = st.span; st.span = null;
       setSrc.run(a.key, a.size, a.size, st.ep, a.file);
       // The boundary: nothing this commit relies on may have moved.
       if (rotating(clerkDir) || listing(clerkDir).sig !== sig) throw new Relist('the archives changed');
       const q = pairing.waitingPrompts(clerkDir);
-      if (!q.ok || q.sig !== st.waitInfo.sig) throw new Relist('the saved queue changed');
+      if (!q.ok || relevant(span, q.map) !== relevant(span, st.waitInfo.map)) throw new Relist('the saved queue changed');
       const tail = live ? readLive(clerkDir, live.end) : readLive(clerkDir, 0);
       if (live ? (!tail || tail.shrunk) : (tail && tail.shrunk)) throw new Relist('the live log changed');
-      if (tail && latePrompts(tail.buf).length) throw new Relist('a late prompt reached the live log');
+      if (tail && relevant(span, group(latePrompts(tail.buf)))) throw new Relist('a late prompt for this archive reached the live log');
       db.exec('COMMIT');
       return { n };
     } catch (e) {
+      st.span = null;
       try { db.exec('ROLLBACK'); } catch { /* none */ }
       if (e instanceof Relist) return 'relist';
       if (e instanceof Unreadable) return 'skip';       // the publication skips it the same way
@@ -105,10 +116,10 @@ function catchUpArchives(db, clerkDir, st, pairing, d) {
   }
 
   for (let pass = 0; pass < PASSES; pass++) {
-    if (rotating(clerkDir)) return out;
+    if (rotating(clerkDir)) return counts;
     const gen = listing(clerkDir);
     const todo = gen.list.filter((a) => { const s = getSrc.get(a.key); return !(s && s.size === a.size && s.head === a.file); });
-    if (!todo.length) return out;
+    if (!todo.length) return counts;
     // Every late prompt in the archives not indexed yet (read once per file; the live log is read per commit).
     const lates = []; let relist = false;
     for (const a of todo) {
@@ -126,12 +137,13 @@ function catchUpArchives(db, clerkDir, st, pairing, d) {
     for (const a of todo) {
       const r = one(a, lates, gen.sig);
       if (r === 'relist') { relist = true; break; }
-      if (r === 'stop') return out;
-      if (r !== 'skip') { out.added += r.n; out.sources++; }
+      if (r === 'stop') return counts;
+      if (r !== 'skip') counts.set(a.key, r.n);
     }
-    if (!relist) return out;
+    if (!relist) return counts;
   }
-  return out;
+  return counts;
 }
+const group = (xs) => { const m = new Map(); for (const x of xs) m.set(x.session, [...(m.get(x.session) || []), x.ts]); return m; };
 
 module.exports = { catchUpArchives, latePrompts };

@@ -23,7 +23,10 @@ if (!PY) { console.log('FAIL: python is needed to score the checks'); process.ex
 const CTL = path.join(__dirname, 'review-822e2c17');
 const root = path.join(__dirname, '..');
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-r822-'));
-const env = { ...process.env, CLERK_OFF: '', CLERK_TEST_CRASH: '', CLERK_TEST_FAIL: '' };
+// Children never see the caller's home or Git config (Uran P2 on 31f5b1eb).
+const box = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-r822-home-')), gitcfg = path.join(box, '.gitconfig'); fs.writeFileSync(gitcfg, '');
+const env = { ...process.env, CLERK_OFF: '', CLERK_TEST_CRASH: '', CLERK_TEST_FAIL: '', HOME: box, USERPROFILE: box,
+  XDG_CONFIG_HOME: path.join(box, '.config'), GIT_CONFIG_GLOBAL: gitcfg, GIT_CONFIG_NOSYSTEM: '1' };
 const run = (file, args, log, append) => {
   const r = spawnSync(process.execPath, [path.join(CTL, file), ...args], { cwd: root, encoding: 'utf8', timeout: 1200000, env });
   (append ? fs.appendFileSync : fs.writeFileSync)(path.join(out, log + '.log'), r.stdout || '');
@@ -39,5 +42,6 @@ run('progress.cjs', ['warm'], 'progress', true);
 run('rotate.cjs', [], 'rotate');
 const a = spawnSync(PY, [path.join(CTL, 'assess.py'), out], { encoding: 'utf8' });
 process.stdout.write(a.stdout || ''); if (a.stderr) process.stdout.write(a.stderr);
+fs.rmSync(box, { recursive: true, force: true });
 if (a.status === 0) fs.rmSync(out, { recursive: true, force: true }); else console.log('logs kept in ' + out);
 process.exit(a.status === 0 ? 0 : 1);

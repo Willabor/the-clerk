@@ -125,6 +125,7 @@ function addLines(st, src, lines) {
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r !== 'object' || Array.isArray(r)) continue;   // a null/odd row must not stop the build
     const session = String(r.session || '');
+    if (st.span && session) { const t = String(r.ts || ''); if (!(st.span.get(session) >= t)) st.span.set(session, t); }   // catch-up: sessions + latest time per archive
     if (r.clerk_eid) {
       // A record written late from the saved queue: searchable, but never paired (Uran, reviews of 6c254964). It goes
       // into an episode of its own. A late PROMPT also means replies of this session from its time on may answer it
@@ -284,13 +285,15 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
     const live = path.join(clerkDir, 'observations.jsonl');
     // Archives first, ONE PER TRANSACTION, at the start of every attempt from a fresh listing (scripts/recall-catchup.js);
     // the publication below is then left with the small live log. A forced rebuild keeps the one-generation rule.
-    const cu = { added: 0, sources: 0 }, cuCache = new Map();
+    // Committed rows per canonical archive key, counted ONCE per build: a replacement (the plain file compressed after
+    // its commit) keeps the latest count; rolled-back work never enters (Uran P3 on 31f5b1eb).
+    const counted = new Map(), cuCache = new Map();
+    const total = () => { let n = 0; for (const v of counted.values()) n += v; return { added: n, sources: counted.size }; };
     for (let attempt = 1; attempt <= 40; attempt++) {
       if (attempt > 1) sleep(Math.min(50 * attempt, 500));       // outside the prompt: a background process
       if (!rebuild) {
-        const c = require('./recall-catchup').catchUpArchives(db, clerkDir, st, pairing, { getSrc, setSrc, delSrc, listing, rotating, Rotated,
-          addLines, idOfFd, idOfBuf, cache: cuCache, pairingDeps: { CHAT_TOOL, EP_TEXT, readable } });
-        cu.added += c.added; cu.sources += c.sources;
+        require('./recall-catchup').catchUpArchives(db, clerkDir, st, pairing, { getSrc, setSrc, delSrc, listing, rotating, Rotated,
+          addLines, idOfFd, idOfBuf, cache: cuCache, counts: counted, pairingDeps: { CHAT_TOOL, EP_TEXT, readable } });
       }
       if (rotating(clerkDir)) continue;
       const stats = { ok: true, added: 0, sources: 0 };
@@ -307,15 +310,15 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         pairing.attach(st, db, clerkDir, { CHAT_TOOL, EP_TEXT, readable });
         const dirtyAt = (() => { try { return fs.statSync(path.join(clerkDir, DIRTY_FILE)).mtimeMs; } catch { return 0; } })();
         if (!st.waitInfo.ok) throw new Rotated('the saved queue changed while it was read');
+        const pub = new Map();
         for (const a of gen.list) {
           const seen = getSrc.get(a.key);
           if (seen && seen.size === a.size && seen.head === a.file) continue;
           let buf; try { buf = fs.readFileSync(path.join(clerkDir, a.file)); } catch (e) { if (e && e.code === 'ENOENT') throw new Rotated('an archive moved'); throw e; }
           if (a.file.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
           delSrc(a.key); st.ep = 0; st.cur = new Map();
-          stats.added += addLines(st, a.key, buf.toString('utf8').split('\n'));
+          pub.set(a.key, addLines(st, a.key, buf.toString('utf8').split('\n')));
           setSrc.run(a.key, a.size, a.size, st.ep, a.file);   // head = which file of the pair was read
-          stats.sources++;
         }
         // A source whose archive is gone (pruned), and rows of older layouts (a '.gz' name as its own source).
         const keys = new Set(gen.list.map((x) => x.key));
@@ -353,7 +356,8 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
           (fd !== null ? !stillSame(live, fd, from, id) : fs.existsSync(live));
         if (moved) throw new Rotated('the logs changed during the build');
         db.exec('COMMIT');
-        stats.added += cu.added; stats.sources += cu.sources;   // catch-up commits, counted once
+        for (const [k, n] of pub) counted.set(k, n);
+        const t = total(); stats.added += t.added; stats.sources += t.sources;   // each archive once
         stats.skills = require('./recall-skills').indexSkills(db, clerkDir);
         const sf = path.join(clerkDir, STAMP_FILE);
         fs.writeFileSync(sf, new Date(started).toISOString()); fs.utimesSync(sf, started / 1000, started / 1000);
@@ -363,7 +367,7 @@ function buildIndex(clerkDir, { rebuild = false } = {}) {
         if (!(e instanceof Rotated)) throw e;
       } finally { if (fd !== null) fs.closeSync(fd); }
     }
-    return { ok: false, why: 'rotating', added: cu.added, sources: cu.sources };                    // no stamp: the refresh stays due
+    return { ok: false, why: 'rotating', ...total() };                    // no stamp: the refresh stays due
   } finally {
     try { db && db.close(); } catch { /* closed */ }
     unlock(clerkDir);
