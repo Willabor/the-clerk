@@ -11,8 +11,14 @@
  *   PLANWRITEFAILED {...}      (an explicit error, or no success answer: never history)
  */
 'use strict';
+const crypto = require('crypto');
 
-const FIELD_MAX = 120;
+// Identity fields up to this size are kept whole (supported size); a longer one is never shown, because a shortened
+// slug is not a name read_plan can be called with (Uran, review of cc9b3ddb).
+const FIELD_MAX = 200;
+
+/** Spike Chat's own room/slug canonical form (store-plans.mjs planSlug): Desktop-Setup is saved as desktop-setup. */
+const canon = (s) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
 
 /** The exact MCP method write_plan, on any server: mcp__<server>__write_plan (not preview_write_plan, not writexplan). */
 function isPlanWrite(tool) {
@@ -37,12 +43,18 @@ function planMeta(r) {
   let a;
   try { a = JSON.parse(s.slice(at)); } catch { return null; }
   if (!a || typeof a !== 'object' || typeof a.plan !== 'string' || !a.plan) return null;
-  const f = (x) => (typeof x === 'string' ? x.replace(/\s+/g, ' ').trim().slice(0, FIELD_MAX) : '');
-  const m = { p: f(a.project), c: f(a.channel), t: f(a.to), s: f(a.plan) };
-  // A save is a POSITIVE answer naming this plan; an error flag, an error text or no answer at all is not.
+  // The identity Spike Chat stores (mcp-plans.mjs callPlanTool): with a channel, `to` is ignored; without one, the
+  // DM recipient is the room. Rooms and slugs are canonical; a recipient is kept as written (trimmed): no alias guess.
+  const channel = typeof a.channel === 'string' ? a.channel.trim() : '';
+  const to = channel ? '' : (typeof a.to === 'string' ? a.to.trim() : '');
+  const m = { p: canon(a.project), c: canon(channel), t: to, s: canon(a.plan) };
+  if (!m.s) return null;
+  m.whole = [m.p, m.c, m.t, m.s].every((v) => v.length <= FIELD_MAX);
+  m.k = crypto.createHash('sha256').update([m.p, m.c, m.t.toLowerCase(), m.s].join('\u0001')).digest('hex').slice(0, 32);
+  // A save is a POSITIVE answer naming this plan's canonical slug; an error flag, an error text or no answer is not.
   const ans = answerOf(r.response);
   const said = /^(?:created|updated) "([^"]+)" as version \d+/.exec(ans.text.trim());
-  m.ok = !ans.isError && !!said && said[1] === a.plan;
+  m.ok = !ans.isError && !!said && said[1] === m.s;
   return m;
 }
 
@@ -50,17 +62,22 @@ function planMeta(r) {
 function headerOf(r) {
   const m = planMeta(r);
   if (!m) return '';
-  return (m.ok ? 'PLANWRITEOK ' : 'PLANWRITEFAILED ') + JSON.stringify({ p: m.p, c: m.c, t: m.t, s: m.s }) + '\n';
+  // k = the full identity (hash), so grouping never depends on a display limit; the fields are whole or left out.
+  const shown = m.whole ? { p: m.p, c: m.c, t: m.t, s: m.s } : { long: 1 };
+  return (m.ok ? 'PLANWRITEOK ' : 'PLANWRITEFAILED ') + JSON.stringify({ k: m.k, ...shown }) + '\n';
 }
 
 /** Read the header back from indexed text: { ok, p, c, t, s } or null. */
 function parseHeader(text) {
   const m = /^PLANWRITE(OK|FAILED) (\{[^\n]*\})\n/.exec(String(text || ''));
   if (!m) return null;
-  try { const o = JSON.parse(m[2]); return { ok: m[1] === 'OK', p: o.p || '', c: o.c || '', t: o.t || '', s: o.s || '' }; } catch { return null; }
+  try {
+    const o = JSON.parse(m[2]);
+    return { ok: m[1] === 'OK', k: String(o.k || ''), whole: !o.long, p: o.p || '', c: o.c || '', t: o.t || '', s: o.s || '' };
+  } catch { return null; }
 }
 
 /** The full identity of a plan: project, channel, DM recipient and slug, each on its own. */
-function planKey(m) { return [m.p, m.c, m.t, m.s].map((x) => String(x).toLowerCase()).join('\u0001'); }
+function planKey(m) { return m.k; }
 
-module.exports = { isPlanWrite, answerOf, planMeta, headerOf, parseHeader, planKey };
+module.exports = { canon, isPlanWrite, answerOf, planMeta, headerOf, parseHeader, planKey };

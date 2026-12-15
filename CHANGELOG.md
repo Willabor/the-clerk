@@ -23,7 +23,14 @@ replay `tests/review-ce91a67b` (29 checks, build and rebuild; run by `tests/test
   with a positive answer ("created/updated ... as version N"); an error answer or none is never history. The date is
   the newest successful save of that plan identity, also when only an older save matched the words. Plans that carry
   a name of the message come first. A one-word message admits a plan by that one word (as for past work).
-- Index schema 4: an older index is not read and is rebuilt in the background at the next session start.
+- Plan identity is Spike Chat's own (`mcp-plans.mjs`, `store-plans.mjs`): canonical project/channel/slug
+  (Desktop-Setup is saved and matched as desktop-setup), `to` ignored when a channel is given, the DM recipient kept
+  as written when not. Grouping uses the full identity (a hash in the header), never a display cut. Names up to 200
+  characters are kept whole; a longer plan name is never shown (a shortened name cannot be called).
+- Stored text: a space after each JSON escape that ends in a letter (a real line break before "GM1" was "nGM1"), and
+  the 1500-character cut never leaves part of an identifier (GM10 cut to GM1). Words up to 200 characters are whole.
+- Index schema 4: an older index is not read and is rebuilt in the background at the next session start. If the old
+  file cannot be removed (EBUSY), it is emptied in one transaction first; if that fails too, it stays the old schema.
 - Stop words: `check needed ones couple` (generic request words that matched unrelated records).
 - `tests/test-review-f086.js` fails when any of Uran's controls exits non-zero, is killed or does not start.
 

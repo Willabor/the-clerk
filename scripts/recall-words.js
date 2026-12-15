@@ -19,6 +19,7 @@ const STOP = new Set(('the and for are but not you all any can had her was one o
 
 const TOPIC_MAX = 12;    // the normal topic budget
 const NAME_MAX = 6;      // names get their own room: they are never pushed out by long topic words
+const WORD_MAX = 200;    // a word or slug up to this length is kept WHOLE (a longer token is not searched at all)
 
 /** A token that is an ID, a hash or a version, not a word of the request. */
 function isNoise(w) {
@@ -37,9 +38,9 @@ function isName(w) {
 function candidates(text) {
   const seen = new Set();
   const out = [];
-  for (const raw of String(text || '').toLowerCase().match(/[a-z0-9][a-z0-9_.\-]{2,40}/g) || []) {
+  for (const raw of String(text || '').toLowerCase().match(/[a-z0-9][a-z0-9_.\-]*/g) || []) {
     const w = raw.replace(/[._-]+$/, '');
-    if (w.length < 3 || STOP.has(w) || seen.has(w) || isNoise(w)) continue;
+    if (w.length < 3 || w.length > WORD_MAX || STOP.has(w) || seen.has(w) || isNoise(w)) continue;
     seen.add(w); out.push(w);
   }
   return out;

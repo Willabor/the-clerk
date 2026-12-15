@@ -188,6 +188,28 @@ test('upgrade: removal AND emptying fail -> the build fails and the index stays 
   assert.strictEqual(plansFor(dirOf(p), 'GM1 Mattermost').length, 2);
 });
 
+test('stored text: a JSON escape is not glued to the next name; a cut never makes a shorter name', () => {
+  const D = require(path.join(S, 'recall-doc.js'));
+  assert.strictEqual(D.spaceEscapes('a\\nGM1 \\tLM2 \\u00e9x'), 'a\\n GM1 \\t LM2 \\u00e9 x');
+  assert.strictEqual(D.spaceEscapes('C:\\\\new \\"q\\"'), 'C:\\\\new \\"q\\"', 'an escaped backslash and quotes are left alone');
+  assert.strictEqual(D.cutWhole('xx GM10 yy', 6), 'xx ', 'GM10 cut to GM1 is dropped');
+  assert.strictEqual(D.cutWhole('xx GM1 yy', 6), 'xx GM1', 'a whole name at the cut stays');
+  assert.strictEqual(D.cutWhole('xx GM1-b y', 6), 'xx ', 'a name joined to more by a hyphen is dropped');
+}, false);
+test('plan identity is Spike Chat\'s: canonical slug, `to` ignored with a channel, a too-long name never shown', () => {
+  const p = project([
+    plan('2026-12-12T16:00:00.000Z', { project: 'Ops', channel: 'Dispatch', to: 'Bob', plan: 'Desktop-Setup', body: 'GM1 Mattermost' },
+      'updated "desktop-setup" as version 2 (9 bytes, sha256 0123456789ab…).'),
+    plan('2026-12-12T16:01:00.000Z', { project: 'ops', channel: 'b', plan: 'x'.repeat(201), body: 'GM1 Mattermost' },
+      `updated "${'x'.repeat(201)}" as version 2 (9 bytes).`),
+  ]);
+  const out = ctx(hook(p, 'GM1 Mattermost'));
+  assert.match(out, /- plan "desktop-setup" in ops\/dispatch \(last written 2026-12-12\)/, out);
+  const plans = (out.split('Your plans on this (read before you act):\n')[1] || '').split('\n').filter((l) => l.startsWith('- plan '));
+  assert.strictEqual(plans.length, 1, out);
+  assert.doesNotMatch(plans[0], /Bob|xxxxx/, 'no ignored recipient, no shortened name');
+});
+
 (async () => {
   for (const [name, fn, needs] of queue) {
     if (needs && !HAS_SQLITE) { skipped++; console.log(`  SKIP ${name} (node:sqlite not in Node ${process.version})`); continue; }

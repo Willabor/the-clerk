@@ -30,7 +30,7 @@ function plansFor(clerkDir, text, { limit = 2 } = {}) {
     const by = new Map();
     for (const r of rows) {
       const m = PM.parseHeader(r.text);
-      if (!m || !m.ok || !PM.isPlanWrite(r.tool)) continue;
+      if (!m || !m.ok || !m.k || !m.whole || !PM.isPlanWrite(r.tool)) continue;   // never a shortened name
       const matched = W.matchedIn(r.text, words).length;
       const named = W.matchedIn(r.text, nm).length;
       if (matched < need && !named) continue;
@@ -43,7 +43,7 @@ function plansFor(clerkDir, text, { limit = 2 } = {}) {
     // The date: the newest successful save of each identity, over ALL saves (not only the ones that matched).
     for (const r of db.prepare('SELECT text, ts, tool FROM hits WHERE hits MATCH \'"planwriteok"\'').all()) {
       const m = PM.parseHeader(r.text);
-      if (!m || !m.ok || !PM.isPlanWrite(r.tool)) continue;
+      if (!m || !m.ok || !m.k || !PM.isPlanWrite(r.tool)) continue;
       const cur = by.get(PM.planKey(m));
       if (cur && r.ts > cur.ts) cur.ts = r.ts;
     }
