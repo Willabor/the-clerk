@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.4] - 2026-12-15
+
+The recall hint, from real use (a store-computer question got 5 hints about other machines while the agent's own
+plan already listed the named ones as done). Each has a test in `tests/test-v134.js` that fails on 1.3.3.
+
+### Changed
+- **Named things first**: a message that names a machine, host or plan (`gm1`, `nex-mm2`, `store-computers-cleanup`)
+  puts the past work on that name first (then more key words, then newest). The hint searches a pool of 40, not 12.
+- **Your plans on this**: the hint lists up to 2 plans the agent wrote (`write_plan` calls) on the subject, newest
+  write date, before skills and past work.
+- Stop words: `check needed ones couple` (generic request words that matched unrelated records).
+- `tests/test-review-f086.js` fails when any of Uran's controls exits non-zero, is killed or does not start.
+
 ## [1.2.0] - 2026-12-10
 
 Five fixes from a review of the installed copy (Willabor: "Go 1-5"). Each has a test that fails on v1.1.
