@@ -149,6 +149,45 @@ test('a save with no answer (legacy record) or an error answer is never a plan; 
   assert.doesNotMatch(out, /PLANWRITE/, 'the index header is never shown');
 });
 
+// An index left by an older version: the same records, but the text without the plan header, and schema 3.
+function oldIndex(p) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(dirOf(p), 'recall.db'));
+  for (const r of db.prepare('SELECT rowid, text FROM hits').all()) {
+    db.prepare('UPDATE hits SET text = ? WHERE rowid = ?').run(r.text.replace(/^PLANWRITE(?:OK|FAILED) \{[^\n]*\}\n/, ''), r.rowid);
+  }
+  db.exec('PRAGMA user_version = 3'); db.close();
+}
+const INJECT = path.join(__dirname, 'fixtures', 'inject-index-fail.js');
+const injected = (p, mode) => node(['--require', INJECT, path.join(S, 'recall.js'), '--dir', dirOf(p), '--index'], { env: { CLERK_INJECT: mode } });
+const userVersion = (p) => { const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(path.join(dirOf(p), 'recall.db')); try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); } };
+const twoPlans = () => project([
+  plan('2026-12-12T16:00:00.000Z', { project: 'ops', channel: 'a', plan: 'gm1-cleanup', body: 'GM1 Mattermost' }),
+  plan('2026-12-12T16:01:00.000Z', { project: 'ops', channel: 'b', plan: 'gm1-backup', body: 'GM1 Mattermost' }),
+]);
+test('upgrade: the old index file cannot be removed (EBUSY) -> it is emptied first, and both plans appear', () => {
+  const p = twoPlans(); oldIndex(p);
+  const { plansFor } = require(path.join(S, 'recall.js'));
+  assert.deepStrictEqual(plansFor(dirOf(p), 'GM1 Mattermost'), [], 'the old index is not read');
+  const r = injected(p, 'busy');
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(dirOf(p), 'recall.db')), 'the injection held: the file was not removed');
+  assert.ok(userVersion(p) >= 4);
+  assert.strictEqual(plansFor(dirOf(p), 'GM1 Mattermost').length, 2, 'both plans, after the upgrade itself');
+  assert.strictEqual(recallCli(p, ['--index']).status, 0);
+  assert.strictEqual(plansFor(dirOf(p), 'GM1 Mattermost').length, 2, 'and after the next normal build');
+});
+test('upgrade: removal AND emptying fail -> the build fails and the index stays the old schema (never marked new)', () => {
+  const p = twoPlans(); oldIndex(p);
+  const r = injected(p, 'busy+drop');
+  assert.notStrictEqual(r.status, 0, 'the build reports the failure');
+  assert.strictEqual(userVersion(p), 3, 'still schema 3: readers keep refusing it');
+  const { plansFor } = require(path.join(S, 'recall.js'));
+  assert.deepStrictEqual(plansFor(dirOf(p), 'GM1 Mattermost'), []);
+  assert.strictEqual(recallCli(p, ['--index']).status, 0, 'the next build (no injection) succeeds');
+  assert.strictEqual(plansFor(dirOf(p), 'GM1 Mattermost').length, 2);
+});
+
 (async () => {
   for (const [name, fn, needs] of queue) {
     if (needs && !HAS_SQLITE) { skipped++; console.log(`  SKIP ${name} (node:sqlite not in Node ${process.version})`); continue; }

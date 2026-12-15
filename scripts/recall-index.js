@@ -72,8 +72,7 @@ function openWriter(clerkDir) {
     const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
     if (!empty && ver !== SCHEMA) {
       db.close(); db = null;
-      for (const f of [file, file + '-wal', file + '-shm']) { try { fs.unlinkSync(f); } catch { /* none */ } }
-      db = new sq.DatabaseSync(file);
+      db = require('./recall-upgrade').resetIndex(sq, file);   // empty, or throws before the new number is written
     }
     db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
       CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
