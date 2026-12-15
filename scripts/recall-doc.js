@@ -10,7 +10,8 @@
  *   Plain text is NEVER changed (Uran, review of dd5e08fa): capture.js stores Read/Edit/Bash/SendMessage summaries and
  *   string responses verbatim, and in C:\nex-mm2\tools a backslash is a backslash. Summary and response are handled
  *   separately: the summary's JSON is the part after "mcp <server>.<method>: " (or the whole summary of an unknown
- *   tool), the response is JSON only if it parses as an object or array.
+ *   tool), the response is JSON only if it PARSES as an object or array, at any size (a shape test is not evidence:
+ *   Uran, review of a98b2f51).
  * - The 1500-character cut could stop inside a word: "GM10" cut to "GM1" became a different, complete name. A cut
  *   inside an identifier now drops that partial identifier.
  */
@@ -20,12 +21,10 @@ const { headerOf, isPlanWrite } = require('./recall-planmeta');
 
 const TEXT_MAX = 1500;          // chars of one record kept in the index
 
-const PARSE_MAX = 512 * 1024;   // a larger value is judged by its shape ({...} / [...]) instead of a full parse
 /** True when s is a JSON object or array (the forms capture.js writes with JSON.stringify). */
 function isJsonValue(s) {
   const t = String(s).trim();
   if (!/^[[{]/.test(t) || !/[\]}]$/.test(t)) return false;
-  if (t.length > PARSE_MAX) return true;
   try { const v = JSON.parse(t); return v !== null && typeof v === 'object'; } catch { return false; }
 }
 /** The summary as indexed: its JSON part with spaced escapes, everything else literal. A channel plan write drops its

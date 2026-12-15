@@ -206,6 +206,9 @@ test('plain text stays literal; only a JSON value gets escape spacing', () => {
   assert.ok(post.includes('a\\n GM1') && post.endsWith(' | ' + win), 'JSON arguments spaced, plain response literal: ' + post);
   const w = D.docOf({ type: 'observation', tool: 'mcp__spike-chat__write_plan', summary: 'mcp spike-chat.write_plan: ' + JSON.stringify({ project: 'ops', channel: 'b', to: 'Printer', plan: 'p', body: 'x' }), response: '' }).text;
   assert.ok(!/Printer/.test(w), 'a channel write drops its ignored to: ' + w);
+  const big = '[INFO] Reading ' + win + ' ' + 'x'.repeat(600 * 1024) + ' [DONE]}';
+  assert.ok(D.docOf({ type: 'observation', tool: 'Bash', summary: 'cmd: run', response: big }).text.includes(win), 'a large plain response that only LOOKS like JSON stays literal');
+  assert.ok(D.isJsonValue(JSON.stringify({ out: 'y'.repeat(600 * 1024) })), 'a large real object is JSON');
 }, false);
 test('plan identity is Spike Chat\'s: canonical slug, `to` ignored with a channel, a too-long name never shown', () => {
   const p = project([
