@@ -196,6 +196,17 @@ test('stored text: a JSON escape is not glued to the next name; a cut never make
   assert.strictEqual(D.cutWhole('xx GM1 yy', 6), 'xx GM1', 'a whole name at the cut stays');
   assert.strictEqual(D.cutWhole('xx GM1-b y', 6), 'xx ', 'a name joined to more by a hyphen is dropped');
 }, false);
+test('plain text stays literal; only a JSON value gets escape spacing', () => {
+  const D = require(path.join(S, 'recall-doc.js'));
+  const win = 'C:\\nex-mm2\\tools\\run.js';
+  const read = D.docOf({ type: 'observation', tool: 'Read', summary: 'read: ' + win, response: JSON.stringify({ stdout: 'ready\nGM1' }) }).text;
+  assert.ok(read.startsWith('read: ' + win + ' | '), 'the Read path is unchanged: ' + read);
+  assert.ok(read.includes('ready\\n GM1'), 'the object response is spaced: ' + read);
+  const post = D.docOf({ type: 'observation', tool: 'mcp__spike-chat__post_to_chat', summary: 'mcp spike-chat.post_to_chat: ' + JSON.stringify({ text: 'a\nGM1' }), response: win }).text;
+  assert.ok(post.includes('a\\n GM1') && post.endsWith(' | ' + win), 'JSON arguments spaced, plain response literal: ' + post);
+  const w = D.docOf({ type: 'observation', tool: 'mcp__spike-chat__write_plan', summary: 'mcp spike-chat.write_plan: ' + JSON.stringify({ project: 'ops', channel: 'b', to: 'Printer', plan: 'p', body: 'x' }), response: '' }).text;
+  assert.ok(!/Printer/.test(w), 'a channel write drops its ignored to: ' + w);
+}, false);
 test('plan identity is Spike Chat\'s: canonical slug, `to` ignored with a channel, a too-long name never shown', () => {
   const p = project([
     plan('2026-12-12T16:00:00.000Z', { project: 'Ops', channel: 'Dispatch', to: 'Bob', plan: 'Desktop-Setup', body: 'GM1 Mattermost' },

@@ -27,9 +27,11 @@ replay `tests/review-ce91a67b` (29 checks, build and rebuild; run by `tests/test
   (Desktop-Setup is saved and matched as desktop-setup), `to` ignored when a channel is given, the DM recipient kept
   as written when not. Grouping uses the full identity (a hash in the header), never a display cut. Names up to 200
   characters are kept whole; a longer plan name is never shown (a shortened name cannot be called).
-- Stored text: a space after each JSON escape that ends in a letter (a real line break before "GM1" was "nGM1"), and
+- Stored text: inside a value that is JSON (MCP arguments, object responses) a space after each escape that ends in a
+  letter (a real line break before "GM1" was "nGM1"); plain text (Read/Edit/Bash paths and commands, string
+  responses) is never changed, so C:\nex-mm2 stays nex-mm2. A channel plan write's ignored `to` is not indexed. And
   the 1500-character cut never leaves part of an identifier (GM10 cut to GM1). Words up to 200 characters are whole.
-- Index schema 4: an older index is not read and is rebuilt in the background at the next session start. If the old
+- Index schema 5 (4 existed only in prerelease builds): an older index is not read and is rebuilt in the background at the next session start. If the old
   file cannot be removed (EBUSY), it is emptied in one transaction first; if that fails too, it stays the old schema.
 - Stop words: `check needed ones couple` (generic request words that matched unrelated records).
 - `tests/test-review-f086.js` fails when any of Uran's controls exits non-zero, is killed or does not start.
