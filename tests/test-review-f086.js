@@ -23,10 +23,14 @@ const out = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-rf086-'));
 const box = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-rf086-home-')), gitcfg = path.join(box, '.gitconfig'); fs.writeFileSync(gitcfg, '');
 const env = { ...process.env, CLERK_OFF: '', CLERK_TEST_CRASH: '', CLERK_TEST_FAIL: '', HOME: box, USERPROFILE: box,
   XDG_CONFIG_HOME: path.join(box, '.config'), GIT_CONFIG_GLOBAL: gitcfg, GIT_CONFIG_NOSYSTEM: '1' };
+let childFailed = 0;   // Uran's follow-up on f086f0d9: a crashed or failed control fails this run, whatever assess.py says
 const run = (file, args, log, append) => {
   const r = spawnSync(process.execPath, [path.join(CTL, file), ...args], { cwd: root, encoding: 'utf8', timeout: 1200000, env });
   (append ? fs.appendFileSync : fs.writeFileSync)(path.join(out, log + '.log'), r.stdout || '');
-  if (r.status !== 0) console.log(`  (${file} ${args.join(' ')} exit ${r.status}: ${(r.stderr || '').split('\n').slice(-3).join(' | ')})`);
+  if (r.status !== 0 || r.signal || r.error) {
+    childFailed++;
+    console.log(`  FAIL (${file} ${args.join(' ')} exit ${r.status} signal ${r.signal || '-'}${r.error ? ' error ' + r.error.message : ''}: ${(r.stderr || '').split('\n').slice(-3).join(' | ')})`);
+  }
 };
 run('readers.cjs', [], 'raw');
 run('matrix.cjs', [], 'matrix');
@@ -35,5 +39,7 @@ if (timed) for (const v of ['normal', 'inArchive', 'inLive']) run('pressure.cjs'
 const a = spawnSync(PY, [path.join(CTL, 'assess.py'), out, ...(timed ? [] : ['--deterministic'])], { encoding: 'utf8' });
 process.stdout.write(a.stdout || ''); if (a.stderr) process.stdout.write(a.stderr);
 fs.rmSync(box, { recursive: true, force: true });
-if (a.status === 0) fs.rmSync(out, { recursive: true, force: true }); else console.log('logs kept in ' + out);
-process.exit(a.status === 0 ? 0 : 1);
+const ok = a.status === 0 && !a.signal && !childFailed;
+if (childFailed) console.log(`FAIL: ${childFailed} control(s) did not finish with exit 0`);
+if (ok) fs.rmSync(out, { recursive: true, force: true }); else console.log('logs kept in ' + out);
+process.exit(ok ? 0 : 1);

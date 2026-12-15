@@ -32,29 +32,25 @@ const { sqlite, docOf, readable, buildIndex, refreshInBackground, INDEX_FILE } =
 const SHOW_MAX = 300;           // chars of one hit shown to the agent
 const { ARCHIVE_RE } = ix;
 
-const STOP = new Set(('the and for are but not you all any can had her was one our out has him his how its may new now ' +
-  'old see two way who did get let put say she too use with that this from have they will your what when been were ' +
-  'than then them into just like more some such only also very over make made about there their which would could ' +
-  'should after before because while where here want need know think yes okay please thanks thank going doing done ' +
-  'really actually right now still each other these those does dont cant wont lets give tell take come them able ' +
-  'task notification output file tool use summary status completed exit code wake').split(' '));
+const W = require('./recall-words');
+const { keywords, names, has, matchedIn } = W;
+const plans = require('./recall-plans');
 
-/** Key words of a message: distinct, not stop words, longest first (they carry the most meaning), at most 12. */
-function keywords(text) {
-  const seen = new Set();
-  const out = [];
-  for (const raw of String(text || '').toLowerCase().match(/[a-z0-9][a-z0-9_.\-]{2,40}/g) || []) {
-    const w = raw.replace(/[._-]+$/, '');
-    if (w.length < 3 || STOP.has(w) || /^\d+$/.test(w) || seen.has(w)) continue;
-    if (/^[0-9a-f]{12,}$/.test(w) || /^toolu_|^task-id|^[a-z0-9]{8,}-[a-z0-9]{4}-/.test(w)) continue;   // ids, hashes
-    seen.add(w); out.push(w);
-  }
-  return out.sort((a, b) => b.length - a.length).slice(0, 12);
+/**
+ * Put the hits that carry a named thing first. Among them: more key words of the message (names count as key words;
+ * a conclusion told to someone weighs a little more, as in query()), then more names, then the newest. The rest keep
+ * their order. (Names first, without the key words, put two greps that only listed "gm1 gm2" above the post that
+ * fixed Mattermost on GM1, for "GM1 and GM2 ... check their mattermost".)
+ */
+function byNames(hits, nm) {
+  if (!nm.length) return hits;
+  const n = (h) => matchedIn(h.text, nm).length;
+  const m = (h) => (h.matched || []).length + weight(h.tool);
+  const named = hits.filter((h) => n(h) > 0).sort((a, b) => m(b) - m(a) || n(b) - n(a) || (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
+  return named.concat(hits.filter((h) => n(h) === 0));
 }
 
-function ftsQuery(words) {
-  return words.map((w) => '"' + w.replace(/"/g, '') + '"').join(' OR ');
-}
+const { ftsQuery } = W;
 
 /**
  * Best past hits for a message, older than `before` (ISO) when given. A hit must share at least two key words with the message (one when the message
@@ -84,14 +80,14 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
     for (const r of rows) {
       if (before && r.tool !== 'SKILL' && r.ts >= before) continue;   // recent work is still in the agent's context
       const low = r.text.toLowerCase();
-      const matched = words.filter((w) => low.includes(w));
+      const matched = words.filter((w) => has(low, w));
       if (matched.length < need) continue;
       // A skill file is long and matches loose words anywhere in its body by chance. What it is FOR is its first line
       // (name + description, the same text Claude Code uses to pick a skill): two key words must be there...
       let head = 0;
       if (r.tool === 'SKILL') {
         const first = low.split('\n', 1)[0];
-        head = words.filter((w) => first.includes(w)).length;
+        head = words.filter((w) => has(first, w)).length;
         // ...or EVERY key word is somewhere in it (a rare term that only the body names, e.g. a tool name).
         if (head < Math.min(2, words.length) && matched.length < words.length) continue;
       }
@@ -121,7 +117,7 @@ function fmtHit(h, max = SHOW_MAX) {
     return `- skill ${m[1] || '?'}: ${d.length > max ? d.slice(0, max) + '…' : d}`;
   }
   const day = (h.ts || '').slice(0, 10) || '?';
-  const t = readable(h.text);
+  const t = readable(h.text.replace(/^PLANWRITE(?:OK|FAILED) \{[^\n]*\}\n/, ''));   // the plan header is for the index
   const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
   const story = [];
   if (h.ask) story.push('asked: "' + cut(h.ask.replace(/\s+/g, ' ').trim(), 100) + '"');
@@ -144,7 +140,7 @@ async function scan(clerkDir, text, limit) {
       const d = docOf(r);
       if (!d) continue;
       const low = d.text.toLowerCase();
-      const matched = words.filter((w) => low.includes(w));
+      const matched = words.filter((w) => has(low, w));
       if (matched.length >= need) best.push({ ...d, matched, score: 0 });
     }
   }
@@ -202,4 +198,4 @@ async function main() {
 
 if (require.main === module) main().catch((e) => { console.error(String(e && e.message || e)); process.exit(2); });
 
-module.exports = { buildIndex, query, keywords, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
+module.exports = { buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };

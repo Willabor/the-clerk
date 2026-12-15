@@ -27,8 +27,7 @@ const DIRTY_FILE = 'recall.dirty';                   // touched by common.drainP
 const LOCK_FILE = 'recall.lock';
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const READER_BUSY_MS = 100;
-const TEXT_MAX = 1500;          // chars of one record kept in the index
-const SCHEMA = 3;               // 3: per-session episodes, live-file identity, WAL
+const SCHEMA = 5;               // 3: per-session episodes, live-file identity, WAL; 4/5: plan-save header + JSON-only escape spacing (1.3.4; 4 was prerelease only)
 const EP_TEXT = 300;            // chars kept of an episode's request and conclusion
 const HEAD_BYTES = 1024;        // bytes of the live file that identify it
 const ARCHIVE_RE = /^observations_archive_.*\.jsonl(\.gz)?$/;
@@ -72,8 +71,7 @@ function openWriter(clerkDir) {
     const empty = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'hits'").get();
     if (!empty && ver !== SCHEMA) {
       db.close(); db = null;
-      for (const f of [file, file + '-wal', file + '-shm']) { try { fs.unlinkSync(f); } catch { /* none */ } }
-      db = new sq.DatabaseSync(file);
+      db = require('./recall-upgrade').resetIndex(sq, file);   // empty, or throws before the new number is written
     }
     db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
       CREATE VIRTUAL TABLE IF NOT EXISTS hits USING fts5(text, ts UNINDEXED, session UNINDEXED, tool UNINDEXED,
@@ -87,20 +85,7 @@ function openWriter(clerkDir) {
   return db;
 }
 
-/** The searchable text of one record, or null for records worth nothing (notifications, markers). */
-function docOf(r) {
-  if (!r || typeof r !== 'object') return null;
-  let text;
-  if (r.type === 'user_prompt') {
-    const m = String(r.message || '');
-    if (/^\s*<task-notification>/.test(m) || !m.trim()) return null;
-    text = 'USER: ' + m;
-  } else if (r.type === 'observation') {
-    text = [r.summary, r.response || r.response_preview].filter(Boolean).join(' | ');
-  } else return null;
-  text = redact(text.slice(0, TEXT_MAX * 2)).text.slice(0, TEXT_MAX);
-  return { text, ts: r.ts || '', session: r.session || '', tool: r.type === 'user_prompt' ? 'USER' : (r.tool || '?') };
-}
+const { docOf } = require('./recall-doc');   // the searchable text of one record (recall-doc.js)
 
 /** A record's text as a person reads it: the message of a chat tool call, short paths. */
 function readable(text) {

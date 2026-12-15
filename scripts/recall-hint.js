@@ -51,12 +51,17 @@ function recallContext(clerkDir, userMessage) {
       + `(pointers to CHECK; all of them: node ~/.claude/clerk/run.js recall-dates.js ${day}):\n`
       + dayRows.map((h) => dates.fmtDay(h)).join('\n');
   }
-  const all = recall.query(clerkDir, text, { limit: 12, before: new Date(Date.now() - RECENT_MS).toISOString() });
+  // v1.3.4: a wider pool (40), so that work on a thing the message NAMES (gm1, hm2) is not cut before it can be put
+  // first; 5 hits were all about other machines on 2026-12-15 while the named one had older, real work.
+  const all = recall.query(clerkDir, text, { limit: 40, before: new Date(Date.now() - RECENT_MS).toISOString() });
   const skillHits = all.filter((h) => h.tool === 'SKILL').slice(0, 2);
-  const past = all.filter((h) => h.tool !== 'SKILL').slice(0, 5);
-  if (!skillHits.length && !past.length) return '';
+  const past = recall.byNames(all.filter((h) => h.tool !== 'SKILL'), recall.names(text)).slice(0, 5);
+  const plans = recall.plansFor(clerkDir, text);
+  if (!skillHits.length && !past.length && !plans.length) return '';
   let out = '[CLERK RECALL] From your own Clerk log and skills (dated pointers to CHECK, not facts; more: '
     + 'node ~/.claude/clerk/run.js recall.js <words>, --skills):';
+  // The agent's own plans first: they hold what is already DONE, which a handful of old hits cannot show.
+  if (plans.length) out += '\nYour plans on this (read before you act):\n' + plans.map((p) => recall.fmtPlan(p)).join('\n');
   if (skillHits.length) out += '\nSkills you have for this:\n' + skillHits.map((h) => recall.fmtHit(h)).join('\n');
   if (past.length) out += '\nYour past work on this:\n' + past.map((h) => recall.fmtHit(h)).join('\n');
   return out;
