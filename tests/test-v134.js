@@ -36,8 +36,11 @@ const rec = (o) => JSON.stringify({ session: 'sOLD', ts: OLD, ...o });
 let nSess = 0;
 const post = (ts, text) => rec({ ts, session: 's' + (++nSess), type: 'observation', tool: 'mcp__spike-chat__post_to_chat',
   summary: 'mcp spike-chat.post_to_chat: ' + JSON.stringify({ to: 'W', text }) });
-const plan = (ts, o) => rec({ ts, type: 'observation', tool: 'mcp__spike-chat__write_plan',
-  summary: 'mcp spike-chat.write_plan: ' + JSON.stringify(o) });
+// A save as Spike Chat answers it (the response text names the plan and its new version). answer: null = a legacy
+// record with no response, or any other text (an error).
+const plan = (ts, o, answer) => rec({ ts, type: 'observation', tool: 'mcp__spike-chat__write_plan',
+  summary: 'mcp spike-chat.write_plan: ' + JSON.stringify(o),
+  ...(answer === null ? {} : { response: JSON.stringify([{ type: 'text', text: answer || `updated "${o.plan}" as version 2 (9 bytes, sha256 0123456789ab…). Next write on this plan must use base_version 2.` }]) }) });
 
 function project(lines) {
   const p = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk134-'));
@@ -119,6 +122,31 @@ test('generic request words alone are not a match ("check ... if needed ... ones
   const r = hook(p, 'The ones that are open, check them if needed, a couple');
   assert.deepStrictEqual(JSON.parse(r.stdout), { continue: true, suppressOutput: true }, r.stdout);
   assert.match(ctx(hook(p, 'rental bridge review')), /Rental bridge review/, 'its real words still find it');
+});
+
+test('refresh: an index of the older schema is not read, and the next build makes the plans appear', () => {
+  const p = project([plan('2026-12-12T16:00:00.000Z', { project: 'dm', to: 'Alice', plan: 'store-computers-cleanup', body: 'GM1 Mattermost fix' })]);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(dirOf(p), 'recall.db'));
+  const cur = db.prepare('PRAGMA user_version').get().user_version;
+  db.exec('PRAGMA user_version = 3'); db.close();
+  assert.ok(cur >= 4, 'the index is schema 4 or later: ' + cur);
+  const { plansFor } = require(path.join(S, 'recall.js'));
+  assert.deepStrictEqual(plansFor(dirOf(p), 'GM1 Mattermost'), [], 'an old-schema index is never read');
+  assert.strictEqual(recallCli(p, ['--index']).status, 0);
+  const got = plansFor(dirOf(p), 'GM1 Mattermost');
+  assert.strictEqual(got.length, 1); assert.strictEqual(got[0].to, 'Alice');
+  assert.match(ctx(hook(p, 'GM1 Mattermost')), /- plan "store-computers-cleanup" in dm with Alice \(last written 2026-12-12\)/);
+});
+test('a save with no answer (legacy record) or an error answer is never a plan; the shown hit hides the header', () => {
+  const p = project([
+    plan('2026-12-12T16:00:00.000Z', { project: 'ops', channel: 'a', plan: 'gm1-legacy', body: 'GM1 Mattermost' }, null),
+    plan('2026-12-12T16:01:00.000Z', { project: 'ops', channel: 'b', plan: 'gm1-error', body: 'GM1 Mattermost' }, 'error: CONFLICT: current version is 7'),
+  ]);
+  const out = ctx(hook(p, 'GM1 Mattermost'));
+  assert.doesNotMatch(out, /Your plans on this/, out);
+  assert.match(out, /Your past work on this/, 'the records are still past work');
+  assert.doesNotMatch(out, /PLANWRITE/, 'the index header is never shown');
 });
 
 (async () => {

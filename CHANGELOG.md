@@ -7,13 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [1.3.4] - 2026-12-15
 
 The recall hint, from real use (a store-computer question got 5 hints about other machines while the agent's own
-plan already listed the named ones as done). Each has a test in `tests/test-v134.js` that fails on 1.3.3.
+plan already listed the named ones as done), and Uran's review of ce91a67b. Tests: `tests/test-v134.js` and his
+replay `tests/review-ce91a67b` (29 checks, build and rebuild; run by `tests/test-review-ce91.js` on Linux).
 
 ### Changed
 - **Named things first**: a message that names a machine, host or plan (`gm1`, `nex-mm2`, `store-computers-cleanup`)
   puts the past work on that name first (then more key words, then newest). The hint searches a pool of 40, not 12.
-- **Your plans on this**: the hint lists up to 2 plans the agent wrote (`write_plan` calls) on the subject, newest
-  write date, before skills and past work.
+  Names are found before the length cut and have their own room (6) next to the 12 topic words.
+- **Whole identifiers**: every word match (key-word counts, names, plans, skills) is a whole, case-insensitive
+  identifier (`scripts/recall-words.js`): `gm1` is not in `gm10`, `store-computers-cleanup` is not in
+  `store-computers-cleanup-old`. Only a real UUID shape is dropped as an ID (`inventory-sync-pricing` is a slug).
+- **Your plans on this**: up to 2 plans the agent SAVED (`write_plan` on any MCP server, the exact method) on the
+  subject, before skills and past work. The plan, project, channel and DM recipient are read from the whole record at
+  index time (`scripts/recall-planmeta.js`), so the text limit and the field order do not matter. A save counts only
+  with a positive answer ("created/updated ... as version N"); an error answer or none is never history. The date is
+  the newest successful save of that plan identity, also when only an older save matched the words. Plans that carry
+  a name of the message come first. A one-word message admits a plan by that one word (as for past work).
+- Index schema 4: an older index is not read and is rebuilt in the background at the next session start.
 - Stop words: `check needed ones couple` (generic request words that matched unrelated records).
 - `tests/test-review-f086.js` fails when any of Uran's controls exits non-zero, is killed or does not start.
 

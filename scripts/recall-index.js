@@ -28,7 +28,7 @@ const LOCK_FILE = 'recall.lock';
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const READER_BUSY_MS = 100;
 const TEXT_MAX = 1500;          // chars of one record kept in the index
-const SCHEMA = 3;               // 3: per-session episodes, live-file identity, WAL
+const SCHEMA = 4;               // 3: per-session episodes, live-file identity, WAL; 4: plan-save header (1.3.4)
 const EP_TEXT = 300;            // chars kept of an episode's request and conclusion
 const HEAD_BYTES = 1024;        // bytes of the live file that identify it
 const ARCHIVE_RE = /^observations_archive_.*\.jsonl(\.gz)?$/;
@@ -96,7 +96,8 @@ function docOf(r) {
     if (/^\s*<task-notification>/.test(m) || !m.trim()) return null;
     text = 'USER: ' + m;
   } else if (r.type === 'observation') {
-    text = [r.summary, r.response || r.response_preview].filter(Boolean).join(' | ');
+    // A write_plan record starts with its plan header, read from the WHOLE record (recall-planmeta.js).
+    text = require('./recall-planmeta').headerOf(r) + [r.summary, r.response || r.response_preview].filter(Boolean).join(' | ');
   } else return null;
   text = redact(text.slice(0, TEXT_MAX * 2)).text.slice(0, TEXT_MAX);
   return { text, ts: r.ts || '', session: r.session || '', tool: r.type === 'user_prompt' ? 'USER' : (r.tool || '?') };
