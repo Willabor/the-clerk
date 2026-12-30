@@ -151,22 +151,31 @@ async function scan(clerkDir, text, limit) {
   return best.slice(0, limit);
 }
 
-/** True when the folder holds a log (the live file or an archive). */
+/** True when the folder holds a log FILE (the live file or an archive). A folder that does not exist has none; any
+ *  other read error is thrown with the folder named (it must not send recall to another folder: GPT r1 #4). */
 function hasLog(clerkDir) {
-  try { return fs.readdirSync(clerkDir).some((f) => f === 'observations.jsonl' || ARCHIVE_RE.test(f)); } catch { return false; }
+  let names;
+  try { names = fs.readdirSync(clerkDir, { withFileTypes: true }); } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return false;
+    throw Object.assign(new Error(`cannot read ${clerkDir}: ${e && e.code || e}`), { clerkDir });
+  }
+  return names.some((n) => n.isFile() && (n.name === 'observations.jsonl' || ARCHIVE_RE.test(n.name)));
 }
+// Folder names compare without case only where the file system does (Windows, macOS).
+const sameDir = (x, y) => (process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() === y.toLowerCase() : x === y);
+const realDir = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 /** The clerk folder of the nearest folder, from `start` upward, that has a log; null when none has one. The walk stops
- *  below the home folder and the drive root: a log there (~/.claude/clerk is the Clerk's own install; C:\.claude\clerk
+ *  at the home folder and below the drive root: a log there (~/.claude/clerk is the Clerk's own install; C:\.claude\clerk
  *  holds sessions started at the root) is never this agent's, not even when the shell is in one of them (2026-12-30:
- *  Tax's shell was in the home folder). */
+ *  Tax's shell was in the home folder). Real paths on both sides, so a link cannot step around the home check. */
 function findClerkDir(start) {
-  const home = path.resolve(require('os').homedir()).toLowerCase();
-  for (let d = path.resolve(start); ; d = path.dirname(d)) {
+  const home = realDir(require('os').homedir());
+  for (let d = realDir(start); ; d = path.dirname(d)) {
+    if (sameDir(d, home) || path.dirname(d) === d) return null;
     const c = path.join(d, '.claude', 'clerk');
-    if (d.toLowerCase() === home || path.dirname(d) === d) return null;
     if (hasLog(c)) return c;
     const up = path.dirname(d);
-    if (path.dirname(up) === up) return null;   // never the drive root
+    if (path.dirname(up) === up) return null;   // never the drive root (or a UNC share root)
   }
 }
 
@@ -177,7 +186,7 @@ async function main() {
     const a = argv[i];
     if (a === '--index') o.index = true;
     else if (a === '--rebuild') { o.index = true; o.rebuild = true; }
-    else if (a === '--dir') o.dir = argv[++i];
+    else if (a === '--dir') { o.dir = argv[++i]; if (!o.dir) { console.error('--dir needs a folder'); process.exit(2); } }
     else if (a === '-n' || a === '--limit') o.limit = Number(argv[++i]) || 10;
     else if (a === '--json') o.json = true;
     else if (a === '--scan') o.scan = true;
@@ -187,13 +196,21 @@ async function main() {
     else o.words.push(a);
   }
   if (o.help) { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(0); }
-  const here = require('./common').clerkDirFor({ cwd: process.cwd() });
-  const found = o.dir ? null : findClerkDir(path.dirname(path.dirname(here)));
-  const dir = o.dir || found || here;
-  if (!o.index && !o.skills && (o.dir ? !hasLog(dir) : !found)) {
-    console.error(`no Clerk log in ${dir}. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`);
-    process.exit(2);
-  }
+  // --index and --skills keep the current folder (they build into it, and the skills timeline reads ITS skill roots);
+  // a search walks up to the agent's log.
+  let dir;
+  try {
+    if (o.dir) dir = path.resolve(o.dir);
+    else {
+      const here = require('./common').clerkDirFor({ cwd: process.cwd() });
+      dir = o.index || o.skills ? here : findClerkDir(path.dirname(path.dirname(here)));
+      if (!dir) { console.error(`no Clerk log in ${here} or a folder above it. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
+    }
+    if (!o.index && !o.skills && !hasLog(dir)) {
+      console.error(`no Clerk log in ${dir}. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`);
+      process.exit(2);
+    }
+  } catch (e) { console.error(String(e && e.message || e)); process.exit(2); }
   if (o.skills) {
     const rows = skills.skillsTimeline(dir);
     rows.forEach((e, i) => {

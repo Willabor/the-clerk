@@ -58,6 +58,37 @@ test('the shell in the HOME folder (whose .claude/clerk is the Clerk install): e
   assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /no Clerk log in/);
 });
 
+test('CLAUDE_PROJECT_DIR set to a subfolder: walks up from it', () => {
+  const r = run(elsewhere, ['--scan', 'bankfeeds'], { CLAUDE_PROJECT_DIR: sub });
+  assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /1 hit\(s\)/);
+});
+test('a log kept only as an archive (.gz) is a log', () => {
+  const p = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-gz-'));
+  fs.mkdirSync(path.join(p, '.claude', 'clerk'), { recursive: true }); fs.mkdirSync(path.join(p, 'r'));
+  fs.writeFileSync(path.join(p, '.claude', 'clerk', 'observations_archive_20261203.jsonl.gz'), require('zlib').gzipSync(JSON.stringify(rec) + '\n'));
+  const r = run(path.join(p, 'r'), ['--scan', 'bankfeeds']);
+  fs.rmSync(p, { recursive: true, force: true });
+  assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /1 hit\(s\)/);
+});
+test('a FOLDER named observations.jsonl is not a log: the walk goes on to the real one', () => {
+  fs.mkdirSync(path.join(sub, '.claude', 'clerk', 'observations.jsonl'), { recursive: true });
+  const r = run(sub, ['--scan', 'bankfeeds']);
+  fs.rmSync(path.join(sub, '.claude'), { recursive: true, force: true });
+  assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.ok(r.stdout.includes(path.join(agent, '.claude', 'clerk')), r.stdout);
+});
+test('--index from a subfolder never builds into the agent folder (no walk for --index)', () => {
+  run(sub, ['--index']);
+  assert.ok(!fs.existsSync(path.join(agent, '.claude', 'clerk', 'recall.db')), 'recall.db appeared in the agent folder');
+});
+test('--skills from a subfolder is not refused for a missing log', () => {
+  const r = run(sub, ['--skills'], { CLERK_SKILL_DIRS: path.join(os.tmpdir(), 'clerk-no-skills') });
+  assert.notStrictEqual(r.status, 2, r.stdout + r.stderr);
+});
+test('--dir with no value: exit 2', () => {
+  const r = run(agent, ['bankfeeds', '--dir']);
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /--dir needs a folder/);
+});
+
 for (const d of [agent, elsewhere]) fs.rmSync(d, { recursive: true, force: true });
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

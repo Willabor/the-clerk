@@ -15,9 +15,9 @@ const path = require('path');
 function projectDir(input) {
   let dir = process.env.CLAUDE_PROJECT_DIR || (input && input.cwd) || process.cwd();
   dir = path.resolve(dir);
-  const parts = dir.split(/[\\/]+/);
-  const i = parts.indexOf('.claude');
-  if (i > 0) dir = parts.slice(0, i).join(path.sep) || path.sep;
+  // Cut at the first ".claude" part by position, so a UNC root (\\server\share) keeps its leading separators.
+  const m = /[\\/]\.claude(?=[\\/]|$)/.exec(dir);
+  if (m) dir = dir.slice(0, m.index) || path.sep;
   // On Windows "C:" alone is the drive's CURRENT folder, not its root.
   if (/^[A-Za-z]:$/.test(dir)) dir += path.sep;
   return dir;
