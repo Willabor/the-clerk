@@ -63,7 +63,7 @@ function query(clerkDir, text, { limit = 5, before = '', minMatch } = {}) {
   const words = keywords(text);
   if (!words.length) return [];
   const db = ix.openReader(clerkDir);
-  if (!db) { const none = []; none.opened = false; return none; }   // the caller scans instead (GPT r6 #8)
+  if (!db) return Object.defineProperty([], 'opened', { value: false });   // the caller scans instead (GPT r6 #8); not enumerable: still deep-equal to []
   try {
     // ONE read transaction: the hits and their episodes come from the same snapshot. Between two statements a build
     // can replace the live file's episodes, and episode ids repeat across generations (Uran R1b).
