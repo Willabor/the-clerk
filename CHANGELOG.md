@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Fixed
+- `recall.js` run from a subfolder of the agent's folder (a repo the shell moved into) searched an empty folder and
+  printed "0 hit(s)". It now walks up to the nearest folder with a log (stopping below the home folder and the drive
+  root) and names the log it searched. No log found: exit 2 with the folder named, never "0 hits". Found 2026-12-30:
+  an agent read "0 hits" and reported its history lost while 14 archives held it. Test: `tests/test-recall-dir.js`.
+
 ## [1.3.4] - 2026-12-15
 
 The recall hint, from real use (a store-computer question got 5 hints about other machines while the agent's own

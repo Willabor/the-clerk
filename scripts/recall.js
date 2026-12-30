@@ -17,7 +17,10 @@
  *   node recall.js --index             build/refresh the index for this project, then exit
  *   node recall.js --skills            the skills this agent created/changed, oldest first
  *   options: --dir <clerkDir>  -n <limit>  --json  --rebuild  --scan (force the slow scan)
- * Exit: 0 hits, 1 none, 2 error.
+ * Without --dir it searches the log of the nearest folder, from the current one upward, that has one (a shell that
+ * moved into a repo inside the agent's folder still finds the agent's log). No log there: exit 2 with the folder named,
+ * never "0 hits" (2026-12-30: Tax read "0 hits" from inside a subfolder and told Willabor his history was gone).
+ * Exit: 0 hits, 1 none, 2 error (also: no log found).
  */
 'use strict';
 
@@ -148,6 +151,23 @@ async function scan(clerkDir, text, limit) {
   return best.slice(0, limit);
 }
 
+/** True when the folder holds a log (the live file or an archive). */
+function hasLog(clerkDir) {
+  try { return fs.readdirSync(clerkDir).some((f) => f === 'observations.jsonl' || ARCHIVE_RE.test(f)); } catch { return false; }
+}
+/** The clerk folder of the nearest folder, from `start` upward, that has a log; null when none has one. The walk stops
+ *  below the home folder and the drive root: a log there (~/.claude/clerk is the Clerk's own install; C:\.claude\clerk
+ *  holds sessions started at the root) is never this agent's. `start` itself is always checked. */
+function findClerkDir(start) {
+  const home = path.resolve(require('os').homedir()).toLowerCase();
+  for (let d = path.resolve(start); ; d = path.dirname(d)) {
+    const c = path.join(d, '.claude', 'clerk');
+    if (hasLog(c) && (d === path.resolve(start) || d.toLowerCase() !== home)) return c;
+    const up = path.dirname(d);
+    if (up === d || path.dirname(up) === up || up.toLowerCase() === home) return null;
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const o = { words: [], limit: 10 };
@@ -165,7 +185,12 @@ async function main() {
     else o.words.push(a);
   }
   if (o.help) { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(0); }
-  const dir = o.dir || require('./common').clerkDirFor({ cwd: process.cwd() });
+  const here = require('./common').clerkDirFor({ cwd: process.cwd() });
+  const dir = o.dir || findClerkDir(path.dirname(path.dirname(here))) || here;
+  if (!o.index && !o.skills && !hasLog(dir)) {
+    console.error(`no Clerk log in ${dir}. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`);
+    process.exit(2);
+  }
   if (o.skills) {
     const rows = skills.skillsTimeline(dir);
     rows.forEach((e, i) => {
@@ -191,11 +216,11 @@ async function main() {
   if (o.json) for (const h of hits) console.log(JSON.stringify(h));
   else {
     for (const h of hits) console.log(fmtHit(h, 600));
-    console.log(`\n${hits.length} hit(s) via ${how}; words: ${keywords(text).join(', ')}`);
+    console.log(`\n${hits.length} hit(s) via ${how}; words: ${keywords(text).join(', ')}; log: ${dir}`);
   }
   process.exit(hits.length ? 0 : 1);
 }
 
 if (require.main === module) main().catch((e) => { console.error(String(e && e.message || e)); process.exit(2); });
 
-module.exports = { buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
+module.exports = { findClerkDir, hasLog, buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
