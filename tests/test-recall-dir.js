@@ -205,12 +205,27 @@ test('the full retry: the live log swapped for a link to the HOME log after the 
     fs.rmSync(lf);
     try { fs.symlinkSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     let err = null, hits = null;
-    try { hits = await recall.scanChecked(found.dir, found.real, 'bankfeeds', 5, found.files); } catch (e) { err = e; }
+    try { hits = await recall.scanChecked(found.dir, found.real, 'bankfeeds', 5, found.files, found.roots, found.rid); } catch (e) { err = e; }
     assert.ok(err && /changed while it was read/.test(err.message), 'expected the change error, got ' + (err ? err.message : 'hits ' + (hits && hits.length)));
   } finally {
     for (const k of Object.keys(env0)) { if (env0[k] === undefined) delete process.env[k]; else process.env[k] = env0[k]; }
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+test('the checked store itself swapped for a junction to another store after the check: change error, nothing from the other store (skipped if links need rights)', async () => {
+  const recall = require(path.join(S, 'recall.js'));
+  const p = tmp('clerk-st-'), c = path.join(p, '.claude', 'clerk'), other = tmp('clerk-stB-');
+  try {
+    fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'observations.jsonl'), JSON.stringify({ ...rec, summary: 'store A, nothing here' }) + '\n');
+    fs.writeFileSync(path.join(other, 'observations.jsonl'), JSON.stringify(rec) + '\n');   // store B has the words
+    const found = recall.findClerkLogs(p);
+    assert.ok(found && found.rid, 'checked with an identity');
+    fs.rmSync(c, { recursive: true, force: true });
+    try { fs.symlinkSync(other, c, 'junction'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
+    let err = null, hits = null;
+    try { hits = await recall.scanChecked(found.dir, found.real, 'bankfeeds', 5, found.files, found.roots, found.rid); } catch (e) { err = e; }
+    assert.ok(err && /changed while it was read/.test(err.message), 'expected the change error, got ' + (err ? err.message : 'hits ' + (hits && hits.length)));
+  } finally { try { fs.rmSync(c); } catch { /* not a link */ } fs.rmSync(p, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true }); }
 });
 test('words that are all too common, in a folder with NO log: still "too common", not "no log"', () => {
   const r = run(elsewhere, ['--scan', 'the']);

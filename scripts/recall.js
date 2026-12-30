@@ -222,14 +222,18 @@ function isForeign(dir, from, roots) {
 function ownLogs(c, roots) {
   const changed = () => new Error(`the log in ${c} changed while it was read (a rotation?). Run recall again.`);
   let vanished = false;
+  // On a retry every "not this agent's" answer is a change, never a reason to go on to the parent (GPT r7 #2).
+  const no = () => { if (vanished) throw changed(); return null; };
   for (let tries = 0; tries < 2; tries++) {
-    const names = logFiles(c);
-    if (!names.length) { if (vanished) throw changed(); return null; }   // emptied while read: never on to the parent (GPT r6 #1)
-    const real = realDir(c);
-    if (isForeign(real, c, roots)) return null;
+    // Resolve the folder FIRST, then list and open through the real folder, and record its identity: a clerk link
+    // re-pointed meanwhile cannot mix two stores (GPT r7 #3, #4).
+    const real = realDir(c), rid = dirId(real);
+    const names = logFiles(real);
+    if (!names.length) return no();   // emptied while read: never on to the parent (GPT r6 #1)
+    if (isForeign(real, c, roots)) return no();
     const files = []; let moved = false;
     for (const n of names) {
-      const p = path.join(c, n);
+      const p = path.join(real, n);
       let f, st;
       try {
         f = fs.realpathSync.native(p);
@@ -241,12 +245,13 @@ function ownLogs(c, roots) {
         if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) { moved = true; break; }   // rotated meanwhile: list again
         throw new Error(`cannot read ${p}: ${e && e.code || e}`);
       }
-      if (isForeign(path.dirname(f), c, roots)) return null;
+      if (isForeign(path.dirname(f), c, roots)) return no();
       files.push({ name: n, path: f, dev: st.dev, ino: st.ino });
     }
-    // a rotation between the listing and the opens can add an archive this list does not have: list again (GPT r6 #2)
-    if (!moved && logFiles(c).join('\n') !== names.join('\n')) moved = true;
-    if (!moved) return { real, files };
+    // a rotation between the listing and the opens can add an archive this list does not have, and the folder or
+    // its link can be swapped: list again (GPT r6 #2, r7 #3)
+    if (!moved && (logFiles(real).join('\n') !== names.join('\n') || dirId(real) !== rid || realDir(c) !== real)) moved = true;
+    if (!moved) return { real, rid, files };
     vanished = true;
   }
   throw changed();   // GPT r5 #4
@@ -254,16 +259,23 @@ function ownLogs(c, roots) {
 /** Scan the checked files; a file that changed before it was read means: check the PINNED store again once (never a
  *  re-pointed clerk link: GPT r6 #4), and any second change, or a store with no own log left, stops with exit 2 (no
  *  partial result: GPT r6 #5). */
-async function scanChecked(dir, store, text, limit, files) {
+async function scanChecked(dir, store, text, limit, files, roots, rid) {
   const changed = () => new Error(`the log in ${dir} changed while it was read (a rotation?). Run recall again.`);
+  const same = () => !rid || dirId(store) === rid;   // the store is still the folder that was checked (GPT r7 #4)
   for (let tries = 0; ; tries++) {
+    if (!same()) throw changed();
     const hits = await scan(store, text, limit, files);
-    if (!hits.changed) return hits;
-    if (tries || !files) throw changed();
-    const again = ownLogs(store); files = again && again.files;
-    if (!files) throw changed();
+    if (!hits.changed) { if (!same()) throw changed(); return hits; }
+    if (tries) throw changed();
+    if (files) {   // the same roots as the first check (GPT r7 #1); --dir has no checked list: it simply reads again (r7 minor)
+      const again = ownLogs(store, roots);
+      if (!again || (rid && again.rid !== rid)) throw changed();
+      files = again.files;
+    }
   }
 }
+/** A folder's identity (device + inode) or null. */
+function dirId(p) { try { const s = fs.statSync(p, { bigint: true }); return `${s.dev}:${s.ino}`; } catch { return null; } }
 /** { dir, files } of the nearest folder, from `start` upward, with its own log; null when none has one. */
 function findClerkLogs(start) {
   const home = realDir(require('os').homedir());
@@ -272,7 +284,7 @@ function findClerkLogs(start) {
     if (sameDir(d, home) || path.dirname(d) === d) return null;
     const c = path.join(d, '.claude', 'clerk');
     const own = ownLogs(c, roots);
-    if (own) return { dir: c, real: own.real, files: own.files, roots };
+    if (own) return { dir: c, real: own.real, rid: own.rid, files: own.files, roots };
     const up = path.dirname(d);
     if (path.dirname(up) === up) return null;   // never the drive root (or a UNC share root)
   }
@@ -300,13 +312,13 @@ async function main() {
   if (!o.index && !o.skills && o.words.length && !keywords(o.words.join(' ')).length) {   // before any discovery (GPT r6 minor)
     console.error(`every word in "${o.words.join(' ')}" is too common to search for. Give a more specific word.`); process.exit(2);
   }
-  let dir, files = null, store = null;
+  let dir, files = null, store = null, rid = null, roots = null;
   try {
     if (o.dir) dir = path.resolve(o.dir);
     else {
       const here = require('./common').clerkDirFor({ cwd: process.cwd() });
       const found = o.index || o.skills ? null : findClerkLogs(path.dirname(path.dirname(here)));
-      dir = o.index || o.skills ? here : found && found.dir; files = found && found.files; store = found && found.real;
+      dir = o.index || o.skills ? here : found && found.dir; files = found && found.files; store = found && found.real; rid = found && found.rid; roots = found && found.roots;
       if (!dir) { console.error(`no Clerk log in ${here} or a folder above it. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
     }
     if (!o.index && !o.skills && !hasLog(dir)) {
@@ -335,16 +347,16 @@ async function main() {
   const text = o.words.join(' ');
   // The store is the REAL folder found by the check, kept even if the clerk link is re-pointed later (GPT r5 #7). Its
   // index is used only when it is the store's own file (not a link to another store's index: GPT r4 #5).
-  store = store || realDir(dir);
+  if (!store) { store = realDir(dir); rid = dirId(store); roots = [path.parse(path.resolve(dir)).root]; }
   const idx = path.join(store, INDEX_FILE);
   // The index counts only when it is the store's own file with the SAME identity before and after the query, and the
   // query could open it; else its answer is dropped and the logs are scanned (GPT r5 #8, r6 #7, #8).
-  const idxId = () => { try { if (fs.lstatSync(idx).isSymbolicLink() || !sameDir(path.dirname(fs.realpathSync.native(idx)), store)) return null; const fd = fs.openSync(idx, 'r'); try { const s = fs.fstatSync(fd, { bigint: true }); return `${s.dev}:${s.ino}`; } finally { fs.closeSync(fd); } } catch { return null; } };
+  const idxId = () => { try { if (dirId(store) !== rid) return null; const l = fs.lstatSync(idx); if (!l.isFile() || !sameDir(path.dirname(fs.realpathSync.native(idx)), store)) return null; const fd = fs.openSync(idx, 'r'); try { const s = fs.fstatSync(fd, { bigint: true }); return `${s.dev}:${s.ino}`; } finally { fs.closeSync(fd); } } catch { return null; } };
   const id0 = o.scan ? null : idxId();
   let hits = id0 ? query(store, text, { limit: o.limit }) : [];
   let how = 'index';
   if (o.scan || !id0 || hits.opened === false || idxId() !== id0) {
-    try { hits = await scanChecked(dir, store, text, o.limit, files); how = 'scan'; }
+    try { hits = await scanChecked(dir, store, text, o.limit, files, roots, rid); how = 'scan'; }
     catch (e) { console.error(String(e && e.message || e)); process.exit(2); }
     // nothing read (the logs went between the search and the scan): no log is exit 2, never "0 hits" (GPT r3 #4, r4 #3)
     if (!hits.read) { console.error(`no Clerk log in ${dir} any more. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
