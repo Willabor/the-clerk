@@ -160,8 +160,14 @@ function logFiles(clerkDir) {
     if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return [];
     throw Object.assign(new Error(`cannot read ${clerkDir}: ${e && e.code || e}`), { clerkDir });
   }
+  const linkIsFile = (name) => {   // a link to a file counts; a dangling link does not; any other error is said (GPT r3 #1)
+    try { return fs.statSync(path.join(clerkDir, name)).isFile(); } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return false;
+      throw Object.assign(new Error(`cannot read ${path.join(clerkDir, name)}: ${e && e.code || e}`), { clerkDir });
+    }
+  };
   return names.filter((n) => (n.name === 'observations.jsonl' || ARCHIVE_RE.test(n.name))
-    && (n.isFile() || (n.isSymbolicLink() && (() => { try { return fs.statSync(path.join(clerkDir, n.name)).isFile(); } catch { return false; } })())))
+    && (n.isFile() || (n.isSymbolicLink() && linkIsFile(n.name))))
     .map((n) => n.name);
 }
 const hasLog = (clerkDir) => logFiles(clerkDir).length > 0;
@@ -184,11 +190,18 @@ function sameDir(x, y) {
  *  Tax's shell was in the home folder). Real paths on both sides; a candidate that IS the install (by a link) is skipped
  *  (GPT r2 #2). */
 function findClerkDir(start) {
-  const home = realDir(require('os').homedir()), install = path.join(home, '.claude', 'clerk');
+  const home = realDir(require('os').homedir());
+  // A store that is never an agent's: the folder that holds its .claude is the home folder or a root (drive, UNC
+  // share). Checked on the REAL clerk folder and on the real target of every log file in it (GPT r3 #2, #3).
+  const foreign = (store) => { const owner = path.dirname(path.dirname(store)); return sameDir(owner, home) || path.dirname(owner) === owner; };
+  const own = (c) => {
+    const files = logFiles(c);
+    return files.length > 0 && !foreign(realDir(c)) && files.every((n) => !foreign(path.dirname(fs.realpathSync.native(path.join(c, n)))));
+  };
   for (let d = realDir(start); ; d = path.dirname(d)) {
     if (sameDir(d, home) || path.dirname(d) === d) return null;
     const c = path.join(d, '.claude', 'clerk');
-    if (hasLog(c) && !sameDir(realDir(c), install)) return c;
+    if (own(c)) return c;
     const up = path.dirname(d);
     if (path.dirname(up) === up) return null;   // never the drive root (or a UNC share root)
   }
@@ -247,7 +260,12 @@ async function main() {
   const text = o.words.join(' ');
   let hits = o.scan ? [] : query(dir, text, { limit: o.limit });
   let how = 'index';
-  if (o.scan || (!hits.length && !fs.existsSync(path.join(dir, INDEX_FILE)))) { hits = await scan(dir, text, o.limit); how = 'scan'; }
+  if (o.scan || (!hits.length && !fs.existsSync(path.join(dir, INDEX_FILE)))) {
+    // the log can go between the search and the scan (a link's target removed): no log is exit 2, never "0 hits" (GPT r3 #4)
+    let files; try { files = logFiles(dir); } catch (e) { console.error(String(e && e.message || e)); process.exit(2); }
+    if (!files.length) { console.error(`no Clerk log in ${dir} any more. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
+    hits = await scan(dir, text, o.limit); how = 'scan';
+  }
   if (o.json) for (const h of hits) console.log(JSON.stringify(h));
   else {
     for (const h of hits) console.log(fmtHit(h, 600));
