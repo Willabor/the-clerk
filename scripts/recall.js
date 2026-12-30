@@ -157,14 +157,16 @@ function hasLog(clerkDir) {
 }
 /** The clerk folder of the nearest folder, from `start` upward, that has a log; null when none has one. The walk stops
  *  below the home folder and the drive root: a log there (~/.claude/clerk is the Clerk's own install; C:\.claude\clerk
- *  holds sessions started at the root) is never this agent's. `start` itself is always checked. */
+ *  holds sessions started at the root) is never this agent's, not even when the shell is in one of them (2026-12-30:
+ *  Tax's shell was in the home folder). */
 function findClerkDir(start) {
   const home = path.resolve(require('os').homedir()).toLowerCase();
   for (let d = path.resolve(start); ; d = path.dirname(d)) {
     const c = path.join(d, '.claude', 'clerk');
-    if (hasLog(c) && (d === path.resolve(start) || d.toLowerCase() !== home)) return c;
+    if (d.toLowerCase() === home || path.dirname(d) === d) return null;
+    if (hasLog(c)) return c;
     const up = path.dirname(d);
-    if (up === d || path.dirname(up) === up || up.toLowerCase() === home) return null;
+    if (path.dirname(up) === up) return null;   // never the drive root
   }
 }
 
@@ -186,8 +188,9 @@ async function main() {
   }
   if (o.help) { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(0); }
   const here = require('./common').clerkDirFor({ cwd: process.cwd() });
-  const dir = o.dir || findClerkDir(path.dirname(path.dirname(here))) || here;
-  if (!o.index && !o.skills && !hasLog(dir)) {
+  const found = o.dir ? null : findClerkDir(path.dirname(path.dirname(here)));
+  const dir = o.dir || found || here;
+  if (!o.index && !o.skills && (o.dir ? !hasLog(dir) : !found)) {
     console.error(`no Clerk log in ${dir}. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`);
     process.exit(2);
   }

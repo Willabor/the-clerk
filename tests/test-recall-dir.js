@@ -14,7 +14,7 @@ const assert = require('assert');
 const S = process.env.CLERK_SCRIPTS || path.join(__dirname, '..', 'scripts');
 let passed = 0, failed = 0;
 const env = () => { const e = { ...process.env }; delete e.CLAUDE_PROJECT_DIR; delete e.CLERK_OFF; return e; };
-const run = (cwd, args) => spawnSync(process.execPath, [path.join(S, 'recall.js'), ...args], { cwd, encoding: 'utf8', timeout: 60000, env: env() });
+const run = (cwd, args, extra) => spawnSync(process.execPath, [path.join(S, 'recall.js'), ...args], { cwd, encoding: 'utf8', timeout: 60000, env: { ...env(), ...extra } });
 const rec = { session: 's1', ts: '2026-07-01T10:00:00.000Z', type: 'observation', tool: 'mcp__spike-chat__post_to_chat',
   summary: 'mcp spike-chat.post_to_chat: ' + JSON.stringify({ to: 'W', text: 'the bankfeeds branch passed review' }) };
 
@@ -47,6 +47,15 @@ test('--dir naming a folder with no log: exit 2 and says so', () => {
 test('a real miss in a real log is still exit 1 with "0 hit(s)"', () => {
   const r = run(sub, ['--scan', 'nothinglikethis']);
   assert.strictEqual(r.status, 1, r.stdout + r.stderr); assert.match(r.stdout, /0 hit\(s\)/);
+});
+
+test('the shell in the HOME folder (whose .claude/clerk is the Clerk install): exit 2, not the install log', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-home-'));
+  fs.mkdirSync(path.join(home, '.claude', 'clerk'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  const r = run(home, ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
+  fs.rmSync(home, { recursive: true, force: true });
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /no Clerk log in/);
 });
 
 for (const d of [agent, elsewhere]) fs.rmSync(d, { recursive: true, force: true });
