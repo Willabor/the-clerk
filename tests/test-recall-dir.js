@@ -12,7 +12,8 @@ const os = require('os');
 const assert = require('assert');
 
 const S = process.env.CLERK_SCRIPTS || path.join(__dirname, '..', 'scripts');
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, skipped = 0;
+const skip = (e) => { console.log('       (skipped: ' + e.code + ')'); return 'skipped'; };   // counted apart from passes
 // Every case runs with its own home folder, and every fixture lives under it, so the walk stops there and never
 // meets the real home's log; no inherited CLERK_SKILL_DIRS (GPT r3 minors).
 const testHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-home-')));
@@ -120,7 +121,7 @@ test('a project clerk folder that is a LINK to the home install is not a log (sk
     fs.mkdirSync(path.join(home, '.claude', 'clerk'), { recursive: true });
     fs.writeFileSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');
     fs.mkdirSync(path.dirname(link), { recursive: true });   // below the home folder, as an agent folder is
-    try { fs.symlinkSync(path.join(home, '.claude', 'clerk'), link, 'junction'); } catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
+    try { fs.symlinkSync(path.join(home, '.claude', 'clerk'), link, 'junction'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     const r = run(path.join(home, 'work', 'p2'), ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
     assert.strictEqual(r.status, 2, r.stdout + r.stderr);
   } finally { try { fs.rmSync(link); } catch { /* not made */ } fs.rmSync(home, { recursive: true, force: true }); }
@@ -131,7 +132,7 @@ test('a project LOG FILE that is a link to the home install log is not a log (sk
     fs.mkdirSync(path.join(home, '.claude', 'clerk'), { recursive: true });
     fs.writeFileSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');
     fs.mkdirSync(path.dirname(lf), { recursive: true });
-    try { fs.symlinkSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
+    try { fs.symlinkSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     const r = run(proj, ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
     assert.strictEqual(r.status, 2, r.stdout + r.stderr);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
@@ -140,9 +141,9 @@ test('a log link that cannot be read (a loop) stops recall with the path, never 
   const p = path.join(sub, 'loop'), lf = path.join(p, '.claude', 'clerk', 'observations.jsonl');
   try {
     fs.mkdirSync(path.dirname(lf), { recursive: true });
-    try { fs.symlinkSync('observations.jsonl', lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
+    try { fs.symlinkSync('observations.jsonl', lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     const r = run(p, ['--scan', 'bankfeeds']);
-    assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /cannot read/);
+    assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /cannot read/); assert.ok(r.stderr.includes(lf), 'names the link: ' + r.stderr);
   } finally { fs.rmSync(p, { recursive: true, force: true }); }
 });
 test('--index from a subfolder WITHOUT its own log never builds into the agent folder above', () => {
@@ -157,7 +158,7 @@ test('a project log linked to a MOVED home install (the install is itself a link
     fs.writeFileSync(path.join(real, 'observations.jsonl'), JSON.stringify(rec) + '\n');
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true }); fs.mkdirSync(path.dirname(lf), { recursive: true });
     try { fs.symlinkSync(real, path.join(home, '.claude', 'clerk'), 'junction'); fs.symlinkSync(path.join(real, 'observations.jsonl'), lf, 'file'); }
-    catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
+    catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     const r = run(proj, ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
     assert.strictEqual(r.status, 2, r.stdout + r.stderr);
   } finally { try { fs.rmSync(path.join(home, '.claude', 'clerk')); } catch { /* not made */ } fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(real, { recursive: true, force: true }); }
@@ -168,30 +169,43 @@ test('a project log linked to a file under ~/logs/agent IS the agent\'s log (ski
   try {
     fs.mkdirSync(store, { recursive: true }); fs.writeFileSync(path.join(store, 'observations.jsonl'), JSON.stringify(rec) + '\n');
     fs.mkdirSync(path.join(proj, 'deep'), { recursive: true }); fs.mkdirSync(path.dirname(lf), { recursive: true });
-    try { fs.symlinkSync(path.join(store, 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
+    try { fs.symlinkSync(path.join(store, 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
     const r = run(path.join(proj, 'deep'), ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
     assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /1 hit\(s\)/);
     assert.ok(r.stdout.includes(path.join(proj, '.claude', 'clerk')), r.stdout);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
-test('the scan reads the CHECKED files: a log link re-pointed after the check is not followed', () => {
+test('the scan reads the CHECKED files: a log replaced by a LINK to another log after the check is not read (skipped if links need rights)', () => {
   const recall = require(path.join(S, 'recall.js'));
-  const p = tmp('clerk-swap-'), lf = path.join(p, '.claude', 'clerk', 'observations.jsonl');
+  const p = tmp('clerk-swap-'), lf = path.join(p, '.claude', 'clerk', 'observations.jsonl'), other = path.join(tmp('clerk-homelog-'), 'observations.jsonl');
   fs.mkdirSync(path.dirname(lf), { recursive: true }); fs.mkdirSync(path.join(p, 'r'));
-  fs.writeFileSync(lf, JSON.stringify(rec) + '\n');
+  fs.writeFileSync(lf, JSON.stringify({ ...rec, summary: 'nothing to find here' }) + '\n');
+  fs.writeFileSync(other, JSON.stringify(rec) + '\n');   // the "home" log, with the words
   const found = recall.findClerkLogs(path.join(p, 'r'));
-  assert.ok(found && found.files.length === 1, JSON.stringify(found));
-  fs.rmSync(lf);   // the log goes after the check: nothing is read, the CLI then exits 2
-  return recall.scan(found.dir, 'bankfeeds', 5, found.files).then((h) => { assert.strictEqual(h.read, 0); assert.strictEqual(h.length, 0); });
+  assert.ok(found && found.files.length === 1 && found.files[0].path === fs.realpathSync.native(lf), 'checked: ' + (found && found.files.map((x) => x.path)));
+  fs.rmSync(lf);
+  try { fs.symlinkSync(other, lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
+  return recall.scan(found.dir, 'bankfeeds', 5, found.files).then((h) => {
+    assert.strictEqual(h.changed, true, 'the swap is seen'); assert.strictEqual(h.read, 0); assert.strictEqual(h.length, 0);
+  });
 });
-test('recall.db linked to another store\'s index is not used: the local logs are scanned', () => {
-  const p = tmp('clerk-idx-'), other = tmp('clerk-other-'), c = path.join(p, '.claude', 'clerk');
-  fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'observations.jsonl'), JSON.stringify(rec) + '\n');
-  fs.writeFileSync(path.join(other, 'recall.db'), 'not this folder\'s index');
-  try { fs.symlinkSync(path.join(other, 'recall.db'), path.join(c, 'recall.db'), 'file'); } catch (e) { if (!noLinks(e)) throw e; console.log('       (skipped: ' + e.code + ')'); return; }
-  const r = run(p, ['bankfeeds']);
-  fs.rmSync(p, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true });
-  assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /1 hit\(s\) via scan/);
+test('recall.db linked to another store\'s REAL index is not used: its hits never show (skipped without node:sqlite or link rights)', () => {
+  try { require('node:sqlite'); } catch (e) { return skip({ code: 'no node:sqlite' }); }
+  const p = tmp('clerk-idx-'), other = tmp('clerk-other-'), c = path.join(p, '.claude', 'clerk'), oc = path.join(other, '.claude', 'clerk');
+  try {
+    fs.mkdirSync(c, { recursive: true }); fs.writeFileSync(path.join(c, 'observations.jsonl'), JSON.stringify(rec) + '\n');
+    fs.mkdirSync(oc, { recursive: true });
+    fs.writeFileSync(path.join(oc, 'observations.jsonl'), JSON.stringify({ ...rec, summary: 'mcp spike-chat.post_to_chat: the zanzibar ledger closed' }) + '\n');
+    const b = run(other, ['--index']); assert.strictEqual(b.status, 0, 'control index: ' + b.stdout + b.stderr);
+    const ctl = run(other, ['zanzibar', 'ledger']); assert.match(ctl.stdout, /1 hit\(s\) via index/, 'control: the other index has the words');
+    try { fs.symlinkSync(path.join(oc, 'recall.db'), path.join(c, 'recall.db'), 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
+    const r = run(p, ['zanzibar', 'ledger']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr); assert.match(r.stdout, /0 hit\(s\) via scan/);
+  } finally { fs.rmSync(p, { recursive: true, force: true }); fs.rmSync(other, { recursive: true, force: true }); }
+});
+test('words that are all too common: exit 2 and says so, never "no log"', () => {
+  const r = run(agent, ['--scan', 'the']);
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /too common/);
 });
 test('--dir with no value: exit 2', () => {
   const r = run(agent, ['bankfeeds', '--dir']);
@@ -200,9 +214,9 @@ test('--dir with no value: exit 2', () => {
 
 (async () => {
   for (const [name, fn] of cases) {
-    try { await fn(); passed++; console.log('  ok   ' + name); } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + e.message); }
+    try { if ((await fn()) === 'skipped') { skipped++; console.log('  skip ' + name); } else { passed++; console.log('  ok   ' + name); } } catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + e.message); }
   }
   fs.rmSync(testHome, { recursive: true, force: true });
-  console.log(`${passed} passed, ${failed} failed`);
+  console.log(`${passed} passed, ${failed} failed, ${skipped} skipped`);
   process.exit(failed ? 1 : 0);
 })();
