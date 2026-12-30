@@ -129,14 +129,15 @@ function fmtHit(h, max = SHOW_MAX) {
 }
 
 /** Slow path without node:sqlite: stream every file, keep the best by matched-word count. */
-async function scan(clerkDir, text, limit) {
+async function scan(clerkDir, text, limit, only) {
   const words = keywords(text);
-  if (!words.length || !fs.existsSync(clerkDir)) return [];
+  const best = []; best.read = 0;
+  if (!words.length || !fs.existsSync(clerkDir)) return best;
   const need = Math.min(2, words.length);
-  const files = logFiles(clerkDir);
-  const best = [];
+  const files = only || logFiles(clerkDir).map((n) => path.join(clerkDir, n));   // only: the checked real paths
   for (const f of files) {
-    let buf = fs.readFileSync(path.join(clerkDir, f));
+    let buf; try { buf = fs.readFileSync(f); } catch { continue; }   // gone since the check: not read
+    best.read++;
     if (f.endsWith('.gz')) { try { buf = zlib.gunzipSync(buf); } catch { continue; } }
     for (const line of buf.toString('utf8').split('\n')) {
       let r; try { r = JSON.parse(line); } catch { continue; }
@@ -148,7 +149,8 @@ async function scan(clerkDir, text, limit) {
     }
   }
   best.sort((a, b) => b.matched.length - a.matched.length || (a.ts < b.ts ? 1 : -1));
-  return best.slice(0, limit);
+  const out = best.slice(0, limit); out.read = best.read;
+  return out;
 }
 
 /** The log files in a folder (the live file and archives), by the same rule for the search and the scan: a name that
@@ -189,19 +191,34 @@ function sameDir(x, y) {
  *  holds sessions started at the root) is never this agent's, not even when the shell is in one of them (2026-12-30:
  *  Tax's shell was in the home folder). Real paths on both sides; a candidate that IS the install (by a link) is skipped
  *  (GPT r2 #2). */
-function findClerkDir(start) {
+function findClerkDir(start) { const r = findClerkLogs(start); return r && r.dir; }
+/** A store that is never an agent's, by IDENTITY (GPT r4 #1, #2): the Clerk's own install (wherever it really is, even
+ *  moved and linked) and a root's store (C:\.claude\clerk, \\srv\share\.claude\clerk). A linked log elsewhere is fine. */
+function isForeign(dir) {
+  const install = realDir(path.join(require('os').homedir(), '.claude', 'clerk'));
+  return sameDir(dir, install) || sameDir(dir, path.join(path.parse(dir).root, '.claude', 'clerk'));
+}
+/** The REAL paths of a folder's logs (the final target of each link), or null when it has none or one is foreign.
+ *  The scan reads exactly these files, so nothing re-pointed after this check is read (GPT r4 #3, #4). */
+function ownLogs(c) {
+  const names = logFiles(c);
+  if (!names.length || isForeign(realDir(c))) return null;
+  const files = [];
+  for (const n of names) {
+    let f; try { f = fs.realpathSync.native(path.join(c, n)); } catch (e) { if (e && e.code === 'ENOENT') continue; throw e; }
+    if (isForeign(path.dirname(f))) return null;
+    files.push(f);
+  }
+  return files.length ? files : null;
+}
+/** { dir, files } of the nearest folder, from `start` upward, with its own log; null when none has one. */
+function findClerkLogs(start) {
   const home = realDir(require('os').homedir());
-  // A store that is never an agent's: the folder that holds its .claude is the home folder or a root (drive, UNC
-  // share). Checked on the REAL clerk folder and on the real target of every log file in it (GPT r3 #2, #3).
-  const foreign = (store) => { const owner = path.dirname(path.dirname(store)); return sameDir(owner, home) || path.dirname(owner) === owner; };
-  const own = (c) => {
-    const files = logFiles(c);
-    return files.length > 0 && !foreign(realDir(c)) && files.every((n) => !foreign(path.dirname(fs.realpathSync.native(path.join(c, n)))));
-  };
   for (let d = realDir(start); ; d = path.dirname(d)) {
     if (sameDir(d, home) || path.dirname(d) === d) return null;
     const c = path.join(d, '.claude', 'clerk');
-    if (own(c)) return c;
+    const files = ownLogs(c);
+    if (files) return { dir: c, files };
     const up = path.dirname(d);
     if (path.dirname(up) === up) return null;   // never the drive root (or a UNC share root)
   }
@@ -226,12 +243,13 @@ async function main() {
   if (o.help) { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(0); }
   // --index and --skills keep the current folder (they build into it, and the skills timeline reads ITS skill roots);
   // a search walks up to the agent's log.
-  let dir;
+  let dir, files = null;
   try {
     if (o.dir) dir = path.resolve(o.dir);
     else {
       const here = require('./common').clerkDirFor({ cwd: process.cwd() });
-      dir = o.index || o.skills ? here : findClerkDir(path.dirname(path.dirname(here)));
+      const found = o.index || o.skills ? null : findClerkLogs(path.dirname(path.dirname(here)));
+      dir = o.index || o.skills ? here : found && found.dir; files = found && found.files;
       if (!dir) { console.error(`no Clerk log in ${here} or a folder above it. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
     }
     if (!o.index && !o.skills && !hasLog(dir)) {
@@ -258,13 +276,15 @@ async function main() {
   }
   if (!o.words.length) { console.error('give some words to search for (try --help)'); process.exit(2); }
   const text = o.words.join(' ');
-  let hits = o.scan ? [] : query(dir, text, { limit: o.limit });
+  // The index is used only when it is this folder's own file (not a link to another store's index: GPT r4 #5).
+  const idx = path.join(dir, INDEX_FILE);
+  let ownIndex = false; try { ownIndex = !fs.lstatSync(idx).isSymbolicLink() && sameDir(path.dirname(fs.realpathSync.native(idx)), realDir(dir)); } catch { /* none */ }
+  let hits = o.scan || !ownIndex ? [] : query(dir, text, { limit: o.limit });
   let how = 'index';
-  if (o.scan || (!hits.length && !fs.existsSync(path.join(dir, INDEX_FILE)))) {
-    // the log can go between the search and the scan (a link's target removed): no log is exit 2, never "0 hits" (GPT r3 #4)
-    let files; try { files = logFiles(dir); } catch (e) { console.error(String(e && e.message || e)); process.exit(2); }
-    if (!files.length) { console.error(`no Clerk log in ${dir} any more. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
-    hits = await scan(dir, text, o.limit); how = 'scan';
+  if (o.scan || !ownIndex) {
+    hits = await scan(dir, text, o.limit, files); how = 'scan';
+    // nothing read (the logs went between the search and the scan): no log is exit 2, never "0 hits" (GPT r3 #4, r4 #3)
+    if (!hits.read) { console.error(`no Clerk log in ${dir} any more. Run this from the agent's folder, or pass --dir <agent folder>/.claude/clerk.`); process.exit(2); }
   }
   if (o.json) for (const h of hits) console.log(JSON.stringify(h));
   else {
@@ -276,4 +296,4 @@ async function main() {
 
 if (require.main === module) main().catch((e) => { console.error(String(e && e.message || e)); process.exit(2); });
 
-module.exports = { findClerkDir, hasLog, logFiles, buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
+module.exports = { findClerkDir, findClerkLogs, ownLogs, hasLog, logFiles, buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
