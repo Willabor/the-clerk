@@ -6,11 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-30
+
 ### Fixed
 - `recall.js` run from a subfolder of the agent's folder (a repo the shell moved into) searched an empty folder and
   printed "0 hit(s)". It now walks up to the nearest folder with a log (stopping below the home folder and the drive
   root) and names the log it searched. No log found: exit 2 with the folder named, never "0 hits". Found 2026-12-30:
   an agent read "0 hits" and reported its history lost while 14 archives held it. Test: `tests/test-recall-dir.js`.
+- A log is used only when it is the agent's own: never the Clerk install's or a drive root's, also not through a
+  link or junction. Logs that change while recall reads them (rotation, a re-pointed link) give exit 2 "changed while
+  it was read", never a partial or foreign answer. A linked `recall.db` of another store is not used. Words that are
+  all too common give exit 2. 7 GPT review rounds (PR #6).
 
 ## [1.3.4] - 2026-12-15
 
