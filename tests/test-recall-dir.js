@@ -76,13 +76,46 @@ test('a FOLDER named observations.jsonl is not a log: the walk goes on to the re
   fs.rmSync(path.join(sub, '.claude'), { recursive: true, force: true });
   assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.ok(r.stdout.includes(path.join(agent, '.claude', 'clerk')), r.stdout);
 });
-test('--index from a subfolder never builds into the agent folder (no walk for --index)', () => {
-  run(sub, ['--index']);
+test('--index builds into the folder it runs in, never the agent folder above (no walk for --index)', () => {
+  const own = path.join(agent, 'repos', 'own'); fs.mkdirSync(path.join(own, '.claude', 'clerk'), { recursive: true });
+  fs.writeFileSync(path.join(own, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  const r = run(own, ['--index']);
+  let sqlite = true; try { require('node:sqlite'); } catch { sqlite = false; }
+  if (sqlite) { assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.ok(fs.existsSync(path.join(own, '.claude', 'clerk', 'recall.db')), 'no recall.db where it ran'); }
   assert.ok(!fs.existsSync(path.join(agent, '.claude', 'clerk', 'recall.db')), 'recall.db appeared in the agent folder');
+  fs.rmSync(own, { recursive: true, force: true });
 });
-test('--skills from a subfolder is not refused for a missing log', () => {
-  const r = run(sub, ['--skills'], { CLERK_SKILL_DIRS: path.join(os.tmpdir(), 'clerk-no-skills') });
+test('--skills lists the skills of the folder it runs in (no walk), not refused for a missing log', () => {
+  const sk = path.join(sub, '.claude', 'skills', 'kid-skill'); fs.mkdirSync(sk, { recursive: true });
+  fs.writeFileSync(path.join(sk, 'SKILL.md'), '---\nname: kid-skill\ndescription: only in the subfolder\n---\nbody\n');
+  const r = run(sub, ['--skills', '--json']);
+  fs.rmSync(path.join(sub, '.claude'), { recursive: true, force: true });
   assert.notStrictEqual(r.status, 2, r.stdout + r.stderr);
+  const rows = r.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const kid = rows.find((x) => x.name === 'kid-skill');
+  assert.ok(kid && kid.onDisk && kid.scope === 'project', 'kid-skill not listed as a project skill: ' + r.stdout.slice(0, 300));
+});
+test('--dir followed by another flag: exit 2', () => {
+  const r = run(agent, ['--skills', '--dir', '--json']);
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /--dir needs a folder/);
+});
+test('a FOLDER named observations.jsonl beside an archive: the scan reads the archive (no EISDIR)', () => {
+  const p = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-mix-'));
+  fs.mkdirSync(path.join(p, '.claude', 'clerk', 'observations.jsonl'), { recursive: true });
+  fs.writeFileSync(path.join(p, '.claude', 'clerk', 'observations_archive_20261203.jsonl.gz'), require('zlib').gzipSync(JSON.stringify(rec) + '\n'));
+  const r = run(p, ['--scan', 'bankfeeds']);
+  fs.rmSync(p, { recursive: true, force: true });
+  assert.strictEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /1 hit\(s\)/);
+});
+test('a project clerk folder that is a LINK to the home install is not a log (skipped if links need rights)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clerk-h2-'));
+  fs.mkdirSync(path.join(home, '.claude', 'clerk'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');
+  const proj = path.join(home, 'work', 'p2'); fs.mkdirSync(path.join(proj, '.claude'), { recursive: true });   // below the home folder, as an agent folder is
+  try { fs.symlinkSync(path.join(home, '.claude', 'clerk'), path.join(proj, '.claude', 'clerk'), 'junction'); } catch (e) { console.log('       (skipped: ' + e.code + ')'); return; }
+  const r = run(proj, ['--scan', 'bankfeeds'], { USERPROFILE: home, HOME: home });
+  fs.rmSync(path.join(proj, '.claude', 'clerk')); fs.rmSync(home, { recursive: true, force: true });
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr);
 });
 test('--dir with no value: exit 2', () => {
   const r = run(agent, ['bankfeeds', '--dir']);

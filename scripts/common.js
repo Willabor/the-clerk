@@ -16,8 +16,9 @@ function projectDir(input) {
   let dir = process.env.CLAUDE_PROJECT_DIR || (input && input.cwd) || process.cwd();
   dir = path.resolve(dir);
   // Cut at the first ".claude" part by position, so a UNC root (\\server\share) keeps its leading separators.
-  const m = /[\\/]\.claude(?=[\\/]|$)/.exec(dir);
-  if (m) dir = dir.slice(0, m.index) || path.sep;
+  // The root (C:\, /, \\server\share\) is never searched: a UNC share may itself be named .claude.
+  const root = path.parse(dir).root, m = /[\\/]\.claude(?=[\\/]|$)/.exec(dir.slice(Math.max(0, root.length - 1)));
+  if (m) dir = dir.slice(0, Math.max(0, root.length - 1) + m.index) || root || path.sep;
   // On Windows "C:" alone is the drive's CURRENT folder, not its root.
   if (/^[A-Za-z]:$/.test(dir)) dir += path.sep;
   return dir;

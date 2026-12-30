@@ -133,7 +133,7 @@ async function scan(clerkDir, text, limit) {
   const words = keywords(text);
   if (!words.length || !fs.existsSync(clerkDir)) return [];
   const need = Math.min(2, words.length);
-  const files = fs.readdirSync(clerkDir).filter((f) => ARCHIVE_RE.test(f) || f === 'observations.jsonl');
+  const files = logFiles(clerkDir);
   const best = [];
   for (const f of files) {
     let buf = fs.readFileSync(path.join(clerkDir, f));
@@ -151,29 +151,44 @@ async function scan(clerkDir, text, limit) {
   return best.slice(0, limit);
 }
 
-/** True when the folder holds a log FILE (the live file or an archive). A folder that does not exist has none; any
- *  other read error is thrown with the folder named (it must not send recall to another folder: GPT r1 #4). */
-function hasLog(clerkDir) {
+/** The log files in a folder (the live file and archives), by the same rule for the search and the scan: a name that
+ *  matches AND is a file (a link to a file counts; a folder of that name does not). A folder that does not exist has
+ *  none; any other read error is thrown with the folder named (it must not send recall elsewhere: GPT r1 #4). */
+function logFiles(clerkDir) {
   let names;
   try { names = fs.readdirSync(clerkDir, { withFileTypes: true }); } catch (e) {
-    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return false;
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return [];
     throw Object.assign(new Error(`cannot read ${clerkDir}: ${e && e.code || e}`), { clerkDir });
   }
-  return names.some((n) => n.isFile() && (n.name === 'observations.jsonl' || ARCHIVE_RE.test(n.name)));
+  return names.filter((n) => (n.name === 'observations.jsonl' || ARCHIVE_RE.test(n.name))
+    && (n.isFile() || (n.isSymbolicLink() && (() => { try { return fs.statSync(path.join(clerkDir, n.name)).isFile(); } catch { return false; } })())))
+    .map((n) => n.name);
 }
-// Folder names compare without case only where the file system does (Windows, macOS).
-const sameDir = (x, y) => (process.platform === 'win32' || process.platform === 'darwin' ? x.toLowerCase() === y.toLowerCase() : x === y);
-const realDir = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+const hasLog = (clerkDir) => logFiles(clerkDir).length > 0;
+/** The real path; for a path that does not exist (a deleted folder), the real path of its nearest existing parent plus
+ *  the rest, so a link cannot step around the home check (GPT r2 #1). */
+function realDir(p) {
+  const abs = path.resolve(p);
+  for (let d = abs, rest = ''; ; rest = path.join(path.basename(d), rest), d = path.dirname(d)) {
+    try { return path.join(fs.realpathSync.native(d), rest); } catch { if (path.dirname(d) === d) return abs; }
+  }
+}
+/** Same folder: by identity (device + inode) when both exist, else by name, without case only on Windows. */
+function sameDir(x, y) {
+  try { const s = fs.statSync(x, { bigint: true }), u = fs.statSync(y, { bigint: true }); if (s.ino && u.ino) return s.dev === u.dev && s.ino === u.ino; } catch { /* one is gone */ }
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
 /** The clerk folder of the nearest folder, from `start` upward, that has a log; null when none has one. The walk stops
  *  at the home folder and below the drive root: a log there (~/.claude/clerk is the Clerk's own install; C:\.claude\clerk
  *  holds sessions started at the root) is never this agent's, not even when the shell is in one of them (2026-12-30:
- *  Tax's shell was in the home folder). Real paths on both sides, so a link cannot step around the home check. */
+ *  Tax's shell was in the home folder). Real paths on both sides; a candidate that IS the install (by a link) is skipped
+ *  (GPT r2 #2). */
 function findClerkDir(start) {
-  const home = realDir(require('os').homedir());
+  const home = realDir(require('os').homedir()), install = path.join(home, '.claude', 'clerk');
   for (let d = realDir(start); ; d = path.dirname(d)) {
     if (sameDir(d, home) || path.dirname(d) === d) return null;
     const c = path.join(d, '.claude', 'clerk');
-    if (hasLog(c)) return c;
+    if (hasLog(c) && !sameDir(realDir(c), install)) return c;
     const up = path.dirname(d);
     if (path.dirname(up) === up) return null;   // never the drive root (or a UNC share root)
   }
@@ -186,7 +201,7 @@ async function main() {
     const a = argv[i];
     if (a === '--index') o.index = true;
     else if (a === '--rebuild') { o.index = true; o.rebuild = true; }
-    else if (a === '--dir') { o.dir = argv[++i]; if (!o.dir) { console.error('--dir needs a folder'); process.exit(2); } }
+    else if (a === '--dir') { o.dir = argv[++i]; if (!o.dir || o.dir.startsWith('-')) { console.error('--dir needs a folder'); process.exit(2); } }
     else if (a === '-n' || a === '--limit') o.limit = Number(argv[++i]) || 10;
     else if (a === '--json') o.json = true;
     else if (a === '--scan') o.scan = true;
@@ -243,4 +258,4 @@ async function main() {
 
 if (require.main === module) main().catch((e) => { console.error(String(e && e.message || e)); process.exit(2); });
 
-module.exports = { findClerkDir, hasLog, buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
+module.exports = { findClerkDir, hasLog, logFiles, buildIndex, query, keywords, names, has, byNames, plansFor: plans.plansFor, fmtPlan: plans.fmtPlan, fmtHit, readable, refreshInBackground, docOf, scan, sqlite, INDEX_FILE };
