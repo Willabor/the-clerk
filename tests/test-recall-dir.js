@@ -189,6 +189,33 @@ test('the scan reads the CHECKED files: a log replaced by a LINK to another log 
     assert.strictEqual(h.changed, true, 'the swap is seen'); assert.strictEqual(h.read, 0); assert.strictEqual(h.length, 0);
   });
 });
+test('the full retry: the live log swapped for a link to the HOME log after the check, an archive still there -> exit-2 error, no partial hits (skipped if links need rights)', async () => {
+  const recall = require(path.join(S, 'recall.js'));
+  const home = tmp('clerk-h6-'), p = path.join(home, 'work', 'p6'), c = path.join(p, '.claude', 'clerk'), lf = path.join(c, 'observations.jsonl');
+  const env0 = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+  try {
+    process.env.USERPROFILE = home; process.env.HOME = home;   // os.homedir() reads these on each call
+    fs.mkdirSync(path.join(home, '.claude', 'clerk'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), JSON.stringify(rec) + '\n');   // the install log has the words
+    fs.mkdirSync(c, { recursive: true });
+    fs.writeFileSync(lf, JSON.stringify({ ...rec, summary: 'the live log, nothing here' }) + '\n');
+    fs.writeFileSync(path.join(c, 'observations_archive_20261203.jsonl.gz'), require('zlib').gzipSync(JSON.stringify(rec) + '\n'));   // a surviving archive WITH the words
+    const found = recall.findClerkLogs(p);
+    assert.ok(found && found.files.length === 2, 'checked: ' + (found && found.files.map((x) => x.name)));
+    fs.rmSync(lf);
+    try { fs.symlinkSync(path.join(home, '.claude', 'clerk', 'observations.jsonl'), lf, 'file'); } catch (e) { if (!noLinks(e)) throw e; return skip(e); }
+    let err = null, hits = null;
+    try { hits = await recall.scanChecked(found.dir, found.real, 'bankfeeds', 5, found.files); } catch (e) { err = e; }
+    assert.ok(err && /changed while it was read/.test(err.message), 'expected the change error, got ' + (err ? err.message : 'hits ' + (hits && hits.length)));
+  } finally {
+    for (const k of Object.keys(env0)) { if (env0[k] === undefined) delete process.env[k]; else process.env[k] = env0[k]; }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+test('words that are all too common, in a folder with NO log: still "too common", not "no log"', () => {
+  const r = run(elsewhere, ['--scan', 'the']);
+  assert.strictEqual(r.status, 2, r.stdout + r.stderr); assert.match(r.stderr, /too common/);
+});
 test('recall.db linked to another store\'s REAL index is not used: its hits never show (skipped without node:sqlite or link rights)', () => {
   try { require('node:sqlite'); } catch (e) { return skip({ code: 'no node:sqlite' }); }
   const p = tmp('clerk-idx-'), other = tmp('clerk-other-'), c = path.join(p, '.claude', 'clerk'), oc = path.join(other, '.claude', 'clerk');
